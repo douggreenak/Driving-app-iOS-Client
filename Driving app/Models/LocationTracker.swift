@@ -11,6 +11,8 @@ final class LocationTracker: NSObject, CLLocationManagerDelegate {
     /// on first use — doing it in `init` blocked the Track tab from appearing the first time.
     private var manager: CLLocationManager?
     private let logger = DriveLogger()
+    /// Keeps the app alive in the background for the whole drive. Held while tracking, released after.
+    private var backgroundSession: CLBackgroundActivitySession?
 
     var isTracking = false
     var points: [RecordedPoint] = []
@@ -206,8 +208,21 @@ final class LocationTracker: NSObject, CLLocationManagerDelegate {
         // Only touched if the app declares the `location` background mode, otherwise CoreLocation
         // raises an assertion and crashes.
         if Self.backgroundLocationEnabled {
+            let changed = manager.allowsBackgroundLocationUpdates != tracking
             manager.allowsBackgroundLocationUpdates = tracking
             manager.showsBackgroundLocationIndicator = tracking
+            // iOS only honors `allowsBackgroundLocationUpdates` when updates START. The idle manager is
+            // already running (map dot) with it false, so flipping it to true and calling
+            // `startUpdatingLocation()` again was a no-op: the drive recorded fine in the foreground,
+            // but if the phone was locked right after tapping Start, updates were suspended until the
+            // app was reopened — leaving one long straight line across the gap. Restart on change.
+            if changed { manager.stopUpdatingLocation(); manager.startUpdatingLocation() }
+        }
+        if tracking {
+            if backgroundSession == nil { backgroundSession = CLBackgroundActivitySession() }
+        } else {
+            backgroundSession?.invalidate()
+            backgroundSession = nil
         }
     }
 
