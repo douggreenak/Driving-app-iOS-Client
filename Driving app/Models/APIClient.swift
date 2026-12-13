@@ -336,6 +336,7 @@ nonisolated struct APIScheduledDrive: Codable, Identifiable {
     let lastStartedAt: String?
     let lastCompletedAt: String?
     let skippedOccurrences: [Double]
+    let canceledOccurrences: [Double]?
     let stops: [RouteStop]?
 }
 
@@ -362,10 +363,9 @@ nonisolated struct APIScheduledDrivePayload: Codable {
     let lastStartedAt: String?
     let lastCompletedAt: String?
     let skippedOccurrences: [Double]
-    /// Occurrences canceled "just this once" (epoch seconds). The web schema doesn't persist these
-    /// yet, so the server ignores the field — cancellation is local-first for now.
+    /// Occurrences canceled "just this once" (epoch seconds).
     let canceledOccurrences: [Double]
-    let stops: [RouteStop]
+    var stops: [RouteStop]
 }
 
 nonisolated struct APIGasEntry: Codable, Identifiable {

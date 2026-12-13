@@ -195,6 +195,9 @@ struct ContentView: View {
             #endif
         }
         .task(id: watchSyncKey) { broadcastToWatch() }
+        // Restarts (back to the fast interval) on every tab switch and return to the foreground, and
+        // is cancelled when the app leaves the foreground, so nothing polls in the background.
+        .task(id: PollKey(active: scenePhase == .active, token: activityToken)) { await pollSchedule() }
         // Shortcuts / Siri hand-off (see `IntentBridge`): drain on launch and on each new request.
         .task {
             ActiveDriveController.current = activeDrive   // lets Siri answer "what's my ETA" in place
@@ -299,9 +302,30 @@ struct ContentView: View {
         #endif
     }
 
+    private struct PollKey: Equatable { let active: Bool; let token: Int }
+
+    /// Picks up web edits to the schedule while the app is open: every 30 s at first, then every 2 min
+    /// once nothing has changed for 5 minutes, to limit server and database compute.
+    private func pollSchedule() async {
+        guard scenePhase == .active else { return }
+        var lastChange = Date.now
+        while !Task.isCancelled {
+            try? await Task.sleep(for: .seconds(Date.now.timeIntervalSince(lastChange) < 300 ? 30 : 120))
+            if Task.isCancelled { return }
+            if activeDrive.hasActiveDrive { continue }
+            // Unstructured so that a tab switch can't cancel a sync halfway through.
+            let context = modelContext
+            if await Task(operation: { await ScheduledDriveStore.sync(context: context) }).value {
+                lastChange = .now
+            }
+        }
+    }
+
     /// Changes whenever the drives/trips the watch mirrors change, so we re-push then.
     private var watchSyncKey: String {
-        let drives = scheduled.map { "\($0.id)\($0.title)\($0.isEnabled)\($0.endAddress)" }.joined()
+        let drives = scheduled.map {
+            "\($0.id)\($0.title)\($0.isEnabled)\($0.endAddress)\($0.departure)\($0.repeatRuleRaw)\($0.paidByRaw)\($0.skippedOccurrences)\($0.canceledOccurrences)"
+        }.joined()
         return "\(allTrips.count)-\(drives.hashValue)-\(payerGroups.count)-\(fuelPrice)"
     }
 

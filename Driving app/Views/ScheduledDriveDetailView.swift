@@ -26,6 +26,8 @@ struct ScheduledDriveDetailView: View {
     @State private var hasFramedRoute = false
     @State private var showEdit = false
     @State private var showDeleteConfirm = false
+    /// Keeps a sync from deleting `drive` out from under this page.
+    @State private var hold = ScheduledDriveStore.Hold()
     /// See `DriveHomeView.now`'s doc comment — same problem (the ON TIME/DELAYED banner, the dots,
     /// and the countdown all used to read `Date()`/`.now` in a computed property, so none of them
     /// ever refreshed on their own while this page stayed open), same fix.
@@ -104,6 +106,12 @@ struct ScheduledDriveDetailView: View {
         // to, or the app was foregrounded — re-fetches the route instead of showing whatever was
         // current the first time it ever opened.
         .task(id: activityToken) { await loadRoute() }
+        .onAppear { ScheduledDriveStore.keep(hold, driveID: drive.id) }
+        // A sync can move the start, destination or stops while this page is open.
+        .onChange(of: usableRouteCoordinates.map { "\($0.latitude),\($0.longitude)" }) { _, _ in
+            hasFramedRoute = false
+            Task { await loadRoute() }
+        }
         .task {
             while !Task.isCancelled {
                 now = .now

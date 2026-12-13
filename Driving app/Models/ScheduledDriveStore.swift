@@ -1,23 +1,9 @@
 import Foundation
 import SwiftData
 
-/// Bidirectional mirror between the local schedule and the web DB: upserts every local
-/// `ScheduledDrive` (create when it has no remote id, otherwise update), PULLS IN any remote drive
-/// that doesn't exist locally yet (added from the web dashboard or another device), and reconciles
-/// genuine deletions — a remote drive that's still missing locally *after* the pull, and isn't one
-/// this device just deleted itself, is treated as removed elsewhere and dropped locally too; a
-/// remote drive this device deleted while offline (recorded in `deletedRemoteIDs` at delete time,
-/// since the live `APIClient.deleteScheduledDrive` call at the point of deletion can't be trusted to
-/// have reached the server) is deleted remotely on this pass instead of being resurrected by the pull.
-/// The schedule is tiny, so pushing/pulling the whole set is cheap and keeps the logic simple and
-/// robust — no per-mutation dirty tracking required.
-///
-/// Before this pulled anything, "remote row with no local match" was assumed to always mean
-/// "deleted locally, clean up the server" — which is only true for THIS device's own offline
-/// deletes. A drive added on the web dashboard or another device looks identical (a remote id the
-/// phone has never seen), so the old logic silently deleted it from the server the next time this
-/// phone synced. The tombstone is what makes "pull it in" vs. "it's a deletion to propagate" safe to
-/// tell apart.
+/// Two-way mirror between the local schedule and the web DB (see `sync`). A fingerprint of what both
+/// sides last agreed on tells a phone-side edit from a web-side one, and `deletedRemoteIDs` records
+/// this device's own deletes so the pull can't resurrect them.
 // @MainActor: the ModelContext passed in is the main-actor `@Environment(\.modelContext)`. A
 // non-isolated async function would run `context.fetch`/mutations on the cooperative pool across
 // `await` network hops — using a ModelContext off its owning thread can crash or corrupt the store.
@@ -60,107 +46,199 @@ enum ScheduledDriveStore {
     private static var isSyncing = false
     private static var rerunRequested = false
 
-    /// Push local scheduled drives to the backend and delete remote ones that are gone locally.
+    // MARK: - Drives on screen
+
+    /// Held by a view that shows one drive, for as long as that view exists (including while it sits
+    /// behind another tab). A web deletion of that drive waits until the view is gone, because
+    /// deleting a SwiftData model a view is still reading can crash.
+    final class Hold { var driveID: UUID? }
+    private struct WeakHold { weak var hold: Hold? }
+    private static var holds: [WeakHold] = []
+
+    static func keep(_ hold: Hold, driveID: UUID) {
+        hold.driveID = driveID
+        holds.removeAll { $0.hold == nil || $0.hold === hold }
+        holds.append(WeakHold(hold: hold))
+    }
+
+    private static func isInUse(_ drive: ScheduledDrive) -> Bool {
+        holds.contains { $0.hold?.driveID == drive.id }
+            || ActiveDriveController.current?.context.scheduled?.id == drive.id
+    }
+
+    // MARK: - Sync
+
+    /// Two-way sync with the backend: pushes drives changed on this phone, applies changes and
+    /// deletions made on the web to drives the phone has NOT changed, and pulls in new ones. If both
+    /// sides changed the same drive, the phone's copy wins. Costs one GET when nothing changed here.
     /// Silently no-ops on network failure (retried on the next call). Concurrent calls coalesce.
+    /// Returns true if anything from the server changed the local schedule.
     @discardableResult
     static func sync(context: ModelContext) async -> Bool {
         if isSyncing { rerunRequested = true; return false }
         isSyncing = true
         defer { isSyncing = false }
-        let ok = await runSync(context: context)
+        var changed = await runSync(context: context)
         // Drain: keep running passes as long as mutations landed during the previous one, so the
         // final reconcile always sees the true final state (a single `if` would strand a change
         // whose sync() fired during the rerun pass until some unrelated future call consumed it).
         while rerunRequested {
             rerunRequested = false
-            _ = await runSync(context: context)
+            if await runSync(context: context) { changed = true }
         }
-        return ok
+        return changed
     }
 
-    // MARK: - Pushed-state fingerprints (skip the PATCH when nothing changed)
+    // MARK: - Pushed-state fingerprints (what the server and phone last agreed on)
 
     private static let pushedSigKey = "ScheduledDriveStore.pushedSignatures.v1"
 
+    /// Keys are sorted: without that the order can differ between launches, every drive looks edited,
+    /// and the phone's old copy gets pushed over changes made on the web.
     private static func signature(_ p: APIScheduledDrivePayload) -> String {
-        guard let d = try? JSONEncoder().encode(p) else { return UUID().uuidString }
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = .sortedKeys
+        guard let d = try? encoder.encode(p) else { return UUID().uuidString }
         return String(decoding: d, as: UTF8.self)
     }
 
-    private static func runSync(context: ModelContext) async -> Bool {
-        guard let drives = try? context.fetch(FetchDescriptor<ScheduledDrive>()) else { return false }
+    /// Re-encodes a stored fingerprint, so ones saved before keys were sorted still compare equal.
+    private static func canonical(_ stored: String?) -> String? {
+        guard let stored,
+              let p = try? JSONDecoder().decode(APIScheduledDrivePayload.self, from: Data(stored.utf8))
+        else { return nil }
+        return signature(p)
+    }
 
-        // Upsert every local drive whose payload changed since the last successful push. Sync runs
-        // on every tab switch and foreground, so PATCHing every drive every time was N network
-        // writes per tab switch for nothing.
-        //
-        // Failures are tracked PER DRIVE: one row the server keeps rejecting (deleted on the web, a
-        // 400 on some field) used to abort the whole pull/reconcile half below on every pass, so a
-        // drive added from the dashboard never reached this phone again.
+    private static func runSync(context: ModelContext) async -> Bool {
+        // Fetched first; everything that compares against it runs after, on the current local state.
+        let remote = try? await APIClient.fetchScheduledDrives()
+        guard let drives = try? context.fetch(FetchDescriptor<ScheduledDrive>()) else { return false }
+        let remoteByID = Dictionary((remote ?? []).map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
+
         var sigs = (UserDefaults.standard.dictionary(forKey: pushedSigKey) as? [String: String]) ?? [:]
-        var anyCreateFailed = false
+        var changed = false
+        var missing: [ScheduledDrive] = []   // unchanged here, gone from the server
+        var cleanLinked = 0
+
+        // Failures are tracked PER DRIVE: one row the server keeps rejecting must not stop the rest.
         for drive in drives {
             let p = payload(for: drive)
             let sig = signature(p)
-            if drive.remoteID == nil {
-                if let remote = try? await APIClient.createScheduledDrive(p) {
-                    drive.remoteID = remote.id
+            guard let rid = drive.remoteID else {
+                if let created = try? await APIClient.createScheduledDrive(p) {
+                    drive.remoteID = created.id
                     drive.synced = true
-                    sigs[remote.id] = sig
-                } else {
-                    anyCreateFailed = true
+                    sigs[created.id] = sig
                 }
-            } else if let rid = drive.remoteID, sigs[rid] != sig {
+                continue
+            }
+            if canonical(sigs[rid]) != sig {
+                // Changed on this phone: push it.
                 do {
                     try await APIClient.updateScheduledDrive(p)
                     drive.synced = true
                     sigs[rid] = sig
                 } catch APIClient.APIError.http(404) {
-                    // Gone on the server (deleted from the web dashboard while this phone still has
-                    // it). The phone's copy is never deleted: unlink it so the next pass re-creates
-                    // it rather than failing forever.
+                    // Deleted on the web, but edited here since: keep the edit. Unlink it so the next
+                    // pass re-creates it rather than failing forever.
                     drive.remoteID = nil
                     drive.synced = false
                     sigs[rid] = nil
-                    anyCreateFailed = true
                 } catch {
-                    // Retried next pass; doesn't block the pull below.
+                    // Retried next pass.
                 }
+            } else if remote != nil {
+                cleanLinked += 1
+                if let r = remoteByID[rid] {
+                    if apply(r, to: drive) {
+                        sigs[rid] = signature(payload(for: drive))
+                        changed = true
+                    }
+                } else {
+                    missing.append(drive)
+                }
+            }
+        }
+
+        // An entirely empty server list with several synced drives here looks like a server problem,
+        // not someone deleting them one by one; keep them.
+        if let remote, !(remote.isEmpty && cleanLinked > 1) {
+            for drive in missing where !isInUse(drive) {
+                if let rid = drive.remoteID { sigs[rid] = nil }
+                context.delete(drive)
+                changed = true
             }
         }
         UserDefaults.standard.set(sigs, forKey: pushedSigKey)
         try? context.save()
 
-        // A failed CREATE means a local drive has no remote id yet; the reconcile below keys on
-        // remote ids, so skip it this pass (the pull half is still safe to run).
-        guard let remote = try? await APIClient.fetchScheduledDrives() else { return true }
-
-        // Re-read local remoteIDs right before reconciling so the upserts above (and anything a
-        // concurrent, coalesced sync landed) are reflected.
-        let current = (try? context.fetch(FetchDescriptor<ScheduledDrive>())) ?? drives
-        let localRemoteIDs = Set(current.compactMap { $0.remoteID })
-        let tombstoned = tombstones()
+        guard let remote else { return changed }
 
         // Pull in anything on the server this device has never seen — added from the web dashboard
         // or another device — UNLESS this device deleted it itself and is just waiting to confirm
         // that with the server (below); pulling it back in would silently undo the user's delete.
-        var pulledAny = false
+        let current = (try? context.fetch(FetchDescriptor<ScheduledDrive>())) ?? []
+        let localRemoteIDs = Set(current.compactMap { $0.remoteID })
+        let tombstoned = tombstones()
         for r in remote where !localRemoteIDs.contains(r.id) && tombstoned[r.id] == nil {
             insertLocal(from: r, context: context)
-            pulledAny = true
+            changed = true
         }
-        if pulledAny { try? context.save() }
+        try? context.save()
 
-        // Reconcile genuine deletions: never when the local set was empty before this run (a fresh
-        // reinstall must not wipe the server) — but a drive still missing after the pull above is now
-        // either something this device deleted (tombstoned — retry the remote delete it may have
-        // missed while offline) or removed on the server by some other means; either way, dropping
-        // its local copy (should it exist) and confirming the remote delete is correct here.
-        guard !drives.isEmpty, !anyCreateFailed else { return true }
+        // Retry deletes made on this phone that may not have reached the server.
         for r in remote where !localRemoteIDs.contains(r.id) && tombstoned[r.id] != nil {
-            try? await APIClient.deleteScheduledDrive(id: r.id)
-            clearTombstone(r.id)
+            if (try? await APIClient.deleteScheduledDrive(id: r.id)) != nil { clearTombstone(r.id) }
         }
+        return changed
+    }
+
+    /// Copies a server row onto a local drive if they differ. Returns true if it changed anything.
+    private static func apply(_ r: APIScheduledDrive, to drive: ScheduledDrive) -> Bool {
+        guard let departure = parseDate(r.departure), let arrival = parseDate(r.scheduledArrival) else { return false }
+        var theirs = payload(for: drive)
+        theirs = APIScheduledDrivePayload(
+            id: r.id, title: r.title, startAddress: r.startAddress, endAddress: r.endAddress,
+            startLat: r.startLat, startLng: r.startLng, endLat: r.endLat, endLng: r.endLng,
+            departure: iso.string(from: departure), estimatedTravelTime: r.estimatedTravelTime,
+            scheduledArrival: iso.string(from: arrival), repeatRule: r.repeatRule, category: r.category,
+            paidBy: r.paidBy, vehicleName: r.vehicleName, notes: r.notes, isEnabled: r.isEnabled,
+            isCanceled: false,
+            lastStartedAt: parseDate(r.lastStartedAt).map { iso.string(from: $0) },
+            lastCompletedAt: parseDate(r.lastCompletedAt).map { iso.string(from: $0) },
+            skippedOccurrences: r.skippedOccurrences,
+            canceledOccurrences: r.canceledOccurrences ?? theirs.canceledOccurrences,
+            stops: r.stops ?? theirs.stops)
+        // Stop ids are ignored: a stop written by the web has none, so decoding invents a new one
+        // on every fetch.
+        func content(_ p: APIScheduledDrivePayload) -> String {
+            var p = p
+            p.stops = p.stops.map { var s = $0; s.id = UUID(uuidString: "00000000-0000-0000-0000-000000000000")!; return s }
+            return signature(p)
+        }
+        guard content(theirs) != content(payload(for: drive)) else { return false }
+
+        drive.title = theirs.title
+        drive.startAddress = theirs.startAddress
+        drive.endAddress = theirs.endAddress
+        drive.startLat = theirs.startLat; drive.startLng = theirs.startLng
+        drive.endLat = theirs.endLat; drive.endLng = theirs.endLng
+        drive.departure = departure
+        drive.estimatedTravelTime = theirs.estimatedTravelTime
+        drive.scheduledArrival = arrival
+        drive.repeatRuleRaw = theirs.repeatRule
+        drive.categoryRaw = theirs.category
+        drive.paidByRaw = theirs.paidBy
+        drive.vehicleName = theirs.vehicleName
+        drive.notes = theirs.notes
+        drive.isEnabled = theirs.isEnabled
+        drive.lastStartedAt = parseDate(r.lastStartedAt)
+        drive.lastCompletedAt = parseDate(r.lastCompletedAt)
+        drive.skippedOccurrences = theirs.skippedOccurrences.map { Date(timeIntervalSince1970: $0) }
+        drive.canceledOccurrences = theirs.canceledOccurrences.map { Date(timeIntervalSince1970: $0) }
+        drive.stops = theirs.stops
+        drive.synced = true
         return true
     }
 
@@ -183,11 +261,12 @@ enum ScheduledDriveStore {
         drive.stops = r.stops ?? []
         drive.lastStartedAt = parseDate(r.lastStartedAt)
         drive.lastCompletedAt = parseDate(r.lastCompletedAt)
+        drive.skippedOccurrences = r.skippedOccurrences.map { Date(timeIntervalSince1970: $0) }
+        drive.canceledOccurrences = (r.canceledOccurrences ?? []).map { Date(timeIntervalSince1970: $0) }
         // Record what the server holds so the first sync doesn't PATCH it straight back.
         var sigs = (UserDefaults.standard.dictionary(forKey: pushedSigKey) as? [String: String]) ?? [:]
         sigs[r.id] = signature(payload(for: drive))
         UserDefaults.standard.set(sigs, forKey: pushedSigKey)
-        drive.skippedOccurrences = r.skippedOccurrences.map { Date(timeIntervalSince1970: $0) }
         context.insert(drive)
     }
 
