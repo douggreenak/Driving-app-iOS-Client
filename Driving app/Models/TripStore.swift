@@ -49,16 +49,27 @@ enum TripStore {
         return PlaceNamer.autoTitle(end: end, endAddress: address, in: places)
     }
 
+    /// Returns nil when there was nothing to save or the database write failed. Safe to repeat: a drive
+    /// that was already saved (the app died right after saving, then recovered the log) isn't saved twice.
     @discardableResult
     static func save(_ input: Input, context: ModelContext) async -> DriveTrip? {
         let pts = input.points
         guard let first = pts.first, let last = pts.last, pts.count >= 2 else { return nil }
+        if let existing = alreadySaved(from: first.t, to: last.t, context: context) {
+            if existing.points.count >= pts.count || existing.remoteID != nil {
+                existing.journeyID = input.journeyID
+                existing.legIndex = input.legIndex
+                existing.legTotal = input.legTotal
+                existing.layoverSeconds = input.layoverSeconds
+                return (try? context.save()) == nil ? nil : existing
+            }
+            context.delete(existing)  // only part of its track made it to disk — save it again in full
+        }
 
         // Measured distance + speeds from the raw track.
         var meters = 0.0
         for i in 1..<pts.count {
-            let step = pts[i - 1].coordinate.distanceMeters(to: pts[i].coordinate)
-            if step < 500 { meters += step }
+            meters += TrackMath.step(from: pts[i - 1], to: pts[i]) ?? 0
         }
         let miles = meters / 1609.34
         let totalSeconds = Int(last.t.timeIntervalSince(first.t))
@@ -105,6 +116,10 @@ enum TripStore {
         trip.legTotal = input.legTotal
         trip.layoverSeconds = input.layoverSeconds
         trip.divertedFromName = input.divertedFromName
+        // The rows below go in over several passes; a sync running in between must not upload the trip
+        // with half its track.
+        uploading.insert(trip.id)
+        defer { uploading.remove(trip.id) }
         context.insert(trip)
 
         // Attach the full track for playback / analysis.
@@ -120,13 +135,19 @@ enum TripStore {
             if i % 300 == 299 { await Task.yield() }
         }
 
-        try? context.save()
+        do { try context.save() } catch { return nil }
 
         // Best-effort remote sync (does not block; failure leaves the local trip intact/unsynced).
         Task.detached {
             await syncToBackend(trip: trip, displayCoords: match.coordinates)
         }
         return trip
+    }
+
+    private static func alreadySaved(from start: Date, to end: Date, context: ModelContext) -> DriveTrip? {
+        var d = FetchDescriptor<DriveTrip>(predicate: #Predicate { $0.date == start && $0.endDate == end })
+        d.fetchLimit = 1
+        return try? context.fetch(d).first
     }
 
     /// Everything needed to log a drive that wasn't GPS-recorded (forgot to hit record, or it
@@ -281,8 +302,7 @@ enum TripStore {
         let first = recorded.first!, last = recorded.last!
         var meters = 0.0
         for i in 1..<recorded.count {
-            let step = recorded[i - 1].coordinate.distanceMeters(to: recorded[i].coordinate)
-            if step < 500 { meters += step }
+            meters += TrackMath.step(from: recorded[i - 1], to: recorded[i]) ?? 0
         }
         let miles = meters / 1609.34
         let secs = Int(last.t.timeIntervalSince(first.t))
@@ -322,26 +342,12 @@ enum TripStore {
 
         try? context.save()
 
-        // Best-effort: push the rewritten geometry/stats — including the new endpoints & addresses —
-        // to the web copy so its map markers and labels stay consistent with the trimmed route.
+        // Push the new times, stats, geometry and the shorter track to the cloud copy. The track is queued
+        // and the edit fingerprint is stale until then, so whatever fails now goes out with a later sync.
         if let remoteID = trip.remoteID {
-            let f = ISO8601DateFormatter()
-            do {
-                try await APIClient.patchTripTrim(
-                    id: remoteID,
-                    date: f.string(from: trip.date),
-                    distance: trip.distance,
-                    duration: max(1, (trip.duration + 30) / 60),
-                    startAddress: trip.startAddress, endAddress: trip.endAddress,
-                    startLat: trip.startLat, startLng: trip.startLng,
-                    endLat: trip.endLat, endLng: trip.endLng,
-                    routeEncoded: Polyline.encode(trip.displayCoordinates))
-                // The endpoints/date are part of the edit fingerprint: record the pushed state so the
-                // next edit pass doesn't re-PATCH the same fields.
-                CloudSync.recordEditSignature(trip)
-            } catch {
-                // Leave the fingerprint stale: `pushLocalEdits` retries the endpoint fields later.
-            }
+            CloudSync.markTrackPending(remoteID)
+            await CloudSync.pushEdits(for: trip)
+            await CloudSync.uploadPoints(for: trip)
         }
         return true
     }
@@ -354,40 +360,28 @@ enum TripStore {
     }
 
     /// Retroactively update every past trip in a car when its name or MPG changes: re-point the
-    /// trips to the (possibly new) name and recompute their speed-aware fuel estimate with the new
-    /// MPG. This keeps the gas-used and paid-by-cost numbers consistent across the whole history.
+    /// trips to the (possibly new) name and, if `newMpg` is given, rescale their fuel estimates to it.
+    /// This keeps the gas-used and paid-by-cost numbers consistent across the whole history.
+    ///
+    /// The estimate is miles ÷ (rated MPG × a speed factor), so a new rated MPG just scales it.
+    /// Recomputing it from the track loaded every GPS point of every trip in the car on the main thread.
     static func updateTripsForVehicle(oldName: String, newName: String, newMpg: Double?, context: ModelContext) {
         let descriptor = FetchDescriptor<DriveTrip>(predicate: #Predicate { $0.vehicleName == oldName })
         guard let trips = try? context.fetch(descriptor), !trips.isEmpty else { return }
         for trip in trips {
             trip.vehicleName = newName
             guard let mpg = newMpg, mpg > 0 else { continue }
-            trip.vehicleMpg = mpg
-            let recorded = trip.orderedPoints.map {
-                RecordedPoint(t: $0.t, coordinate: $0.coordinate, speed: $0.speed,
-                              course: $0.course, accuracy: $0.accuracy, altitude: $0.altitude)
-            }
-            if recorded.count >= 2 {
-                trip.estimatedGallons = FuelModel.gallons(segments: FuelModel.segments(from: recorded), ratedMpg: mpg)
+            let old = trip.vehicleMpg ?? 25  // what estimates use when no MPG is known
+            if trip.estimatedGallons > 0, old > 0 {
+                trip.estimatedGallons *= old / mpg
             } else {
-                // No track (a manually-logged entry, `saveManual`) — mirror ITS math exactly
-                // (`TripStore.saveManual`: `distance / FuelModel.mpg(atMph: avgMph, ratedMpg:)`), not
-                // a flat `distance / mpg`. Using the flat average here silently changed a manual
-                // trip's fuel estimate (and every "Who's paying" total downstream) on ANY save in
-                // `EditVehicleView` — including edits that never touched the MPG at all, since this
-                // recompute runs whenever the name changes too — even though nothing about how much
-                // gas that drive burned actually changed.
                 trip.estimatedGallons = trip.distance / FuelModel.mpg(atMph: trip.avgSpeed, ratedMpg: mpg)
             }
+            trip.vehicleMpg = mpg
         }
         try? context.save()
     }
 
-    /// Push any locally-recorded trips that haven't reached the backend yet. The phone is the
-    /// source of truth, so a "pull to refresh" flushes outstanding uploads rather than fetching.
-    /// Safe to call repeatedly — only unsynced trips are sent. Returns the number newly synced.
-    @MainActor
-    @discardableResult
     /// One-time backfill of `paidBy` onto trips that were synced before the server had the column
     /// (their remote rows all defaulted to SELF). PATCHes each already-synced trip's real payer by
     /// its remote id — non-destructive (never creates or deletes) and idempotent. Only marks itself
@@ -412,6 +406,10 @@ enum TripStore {
         try? await APIClient.patchTripStops(id: remoteID, stops: trip.stops)
     }
 
+    /// Push any locally-recorded trips that haven't reached the backend yet. The phone is the
+    /// source of truth, so a "pull to refresh" flushes outstanding uploads rather than fetching.
+    /// Safe to call repeatedly — only unsynced trips are sent. Returns the number newly synced.
+    @discardableResult
     static func syncPending(context: ModelContext) async -> Int {
         (try? await uploadPending(context: context)) ?? 0
     }
@@ -428,25 +426,10 @@ enum TripStore {
         CloudSyncStatus.shared.pendingUploads = pending.count
         var synced = 0
         var firstError: Error?
-        for trip in pending where !uploading.contains(trip.id) {
-            uploading.insert(trip.id)
-            defer { uploading.remove(trip.id) }
-            // Re-check freshness after taking the slot: the detached first-save `syncToBackend` for
-            // this same trip can complete (flipping `synced` and freeing the slot) during an earlier
-            // iteration's `await`, so without this a backlog would upload it a second time.
-            if trip.synced { continue }
-            do {
-                let remote = try await APIClient.createTrip(makeCreate(for: trip))
-                trip.remoteID = remote.id
-                trip.synced = true
-                synced += 1
-                try? context.save()  // persist right away so a crash can't re-upload it
-                CloudSync.recordEditSignature(trip)
-                await CloudSync.uploadPoints(for: trip)
-            } catch {
-                firstError = firstError ?? error
-            }
-            try? context.save()
+        for trip in pending {
+            // Deleted during an earlier iteration's await, or being uploaded by another path.
+            guard !trip.isDeleted, trip.modelContext != nil, !uploading.contains(trip.id), !trip.synced else { continue }
+            do { if try await upload(trip) { synced += 1 } } catch { firstError = firstError ?? error }
         }
         CloudSyncStatus.shared.pendingUploads = max(0, pending.count - synced)
         if let firstError { throw firstError }
@@ -478,7 +461,10 @@ enum TripStore {
         let byRemoteID = Dictionary(local.compactMap { t in t.remoteID.map { ($0, t) } }, uniquingKeysWith: { a, _ in a })
         var updated = 0
         for r in remote {
-            guard let trip = byRemoteID[r.id] else { continue }
+            guard let trip = byRemoteID[r.id] else {
+                if !CloudSync.pendingTripDeletes().contains(r.id) { CloudSync.noteUnknownTrips() }
+                continue
+            }
             // A phone-side edit whose PATCH hasn't landed yet (offline, server error, the PATCH
             // timing out while this GET got through) must not be overwritten by the cloud's older
             // copy — that would revert it AND fingerprint the reverted state as in-sync, so the
@@ -511,19 +497,43 @@ enum TripStore {
 
     private static func syncToBackend(trip: DriveTrip, displayCoords: [CLLocationCoordinate2D]) async {
         // Skip if this trip is already being uploaded (or has been) by another path.
-        guard !trip.synced, !uploading.contains(trip.id) else { return }
-        uploading.insert(trip.id)
-        defer { uploading.remove(trip.id) }
-        let create = makeCreate(for: trip, routeCoords: displayCoords)
-        if let remote = try? await APIClient.createTrip(create) {
-            trip.remoteID = remote.id
-            trip.synced = true
-            // Persist the synced flag now so an app kill before SwiftData's autosave can't
-            // re-upload this trip on next launch (a second duplicate remote row).
-            try? trip.modelContext?.save()
-            CloudSync.recordEditSignature(trip)
-            await CloudSync.uploadPoints(for: trip)
+        guard !trip.isDeleted, trip.modelContext != nil, !trip.synced, !uploading.contains(trip.id) else { return }
+        _ = try? await upload(trip, routeCoords: displayCoords)
+    }
+
+    /// Create the trip's cloud row and send its track. Returns false if the trip was deleted meanwhile.
+    private static func upload(_ trip: DriveTrip, routeCoords: [CLLocationCoordinate2D]? = nil) async throws -> Bool {
+        let id = trip.id
+        uploading.insert(id)
+        defer { uploading.remove(id) }
+        let sent = CloudSync.snapshot(trip)
+        var create = makeCreate(for: trip, routeCoords: routeCoords)
+        let hasDiversion = create.divertedFromName != nil
+        var complete = true
+        let remote: APITrip
+        do {
+            remote = try await APIClient.createTrip(create)
+        } catch APIClient.APIError.http(422) where create.vehicleName != nil {
+            // The server refuses a car it doesn't know (deleted or renamed since the drive). Create the
+            // trip without it; the details that follow carry the name.
+            create.vehicleName = nil
+            complete = false
+            remote = try await APIClient.createTrip(create)
         }
+        if hasDiversion, APIClient.serverStoresTripDetails != true { complete = false }
+        guard !trip.isDeleted, trip.modelContext != nil else {
+            // Deleted here while it was uploading: take the new cloud row away again, or the next sync
+            // would restore the trip from it.
+            await CloudSync.deleteRemoteTrip(remote.id)
+            return false
+        }
+        trip.remoteID = remote.id
+        trip.synced = true
+        // Persist right away so an app kill before SwiftData's autosave can't upload it twice.
+        try? trip.modelContext?.save()
+        CloudSync.recordCreated(remote.id, sent: sent, includesDetails: complete)
+        await CloudSync.uploadPoints(for: trip)
+        return true
     }
 
     /// The full-fidelity create payload for a trip — every field the backend stores, so the cloud
@@ -562,6 +572,7 @@ enum TripStore {
         c.legIndex = trip.legIndex
         c.legTotal = trip.legTotal
         c.isManualEntry = trip.isManualEntry
+        c.divertedFromName = trip.divertedFromName
         return c
     }
 }

@@ -82,17 +82,7 @@ struct TripEditCard: View {
 
     /// Mirror the corrected endpoint to the cloud copy (best-effort; the phone stays the source of truth).
     private func pushEndpoints() {
-        guard let remoteID = trip.remoteID else { return }
-        let snapshot = (trip.date, trip.distance, trip.duration, trip.startAddress, trip.endAddress,
-                        trip.startLat, trip.startLng, trip.endLat, trip.endLng, Polyline.encode(trip.displayCoordinates))
-        Task {
-            try? await APIClient.patchTripTrim(
-                id: remoteID, date: ISO8601DateFormatter().string(from: snapshot.0),
-                distance: snapshot.1, duration: max(1, (snapshot.2 + 30) / 60),
-                startAddress: snapshot.3, endAddress: snapshot.4,
-                startLat: snapshot.5, startLng: snapshot.6, endLat: snapshot.7, endLng: snapshot.8,
-                routeEncoded: snapshot.9)
-        }
+        Task { await CloudSync.pushEdits(for: trip) }
     }
 }
 

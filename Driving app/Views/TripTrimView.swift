@@ -255,7 +255,7 @@ struct TripTrimView: View {
         var m = 0.0
         for i in (loI + 1)...hiI {
             let step = points[i - 1].coordinate.distanceMeters(to: points[i].coordinate)
-            if step < 500 { m += step }
+            if TrackMath.isPlausible(meters: step, seconds: points[i].t.timeIntervalSince(points[i - 1].t)) { m += step }
         }
         return m / 1609.34
     }

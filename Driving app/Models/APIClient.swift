@@ -29,9 +29,20 @@ struct APIClient {
         try await Task.detached(priority: .userInitiated) { try JSONEncoder().encode(value) }.value
     }
 
+    /// Whether the server stores the fields in `TripDetailsPatch`. An older server silently ignores them,
+    /// so an edit must not be marked as sent until a reply has shown it understands them. Nil = not
+    /// known yet this launch.
+    private(set) static var serverStoresTripDetails: Bool?
+
+    private static func noteCapabilities(_ tripReply: Data) {
+        guard let o = try? JSONSerialization.jsonObject(with: tripReply) as? [String: Any], o["id"] != nil else { return }
+        serverStoresTripDetails = o.keys.contains("divertedFromName")
+    }
+
     static func createTrip(_ trip: APITripCreate) async throws -> APITrip {
         let body = try await encodeOffMain(trip)
         let data = try await post("/api/trips", body: body)
+        noteCapabilities(data)
         return try await decodeOffMain(APITrip.self, from: data)
     }
 
@@ -67,6 +78,60 @@ struct APIClient {
         _ = try await request("PATCH", "/api/trips", body: body)
     }
 
+    /// The rest of a trip: its title, times, car, fuel, diversion and measured stats/geometry. These
+    /// change when a trip is trimmed, renamed, graded against a schedule, or its car is edited.
+    nonisolated struct TripDetailsPatch: Encodable, Sendable {
+        let id: String
+        let name: String?
+        let date: String, endDate: String
+        let distance: Double, duration: Int, movingSeconds: Int
+        let maxSpeed: Double, avgSpeed: Double
+        let estimatedGallons: Double
+        let vehicleName: String?, vehicleMpg: Double?
+        let scheduledDeparture: String?, scheduledArrival: String?
+        let divertedFromName: String?
+        let matchedPolyline: String?, matchedFraction: Double, usedRouteMatching: Bool
+        let routeEncoded: String
+        let journeyId: String?, legIndex: Int, legTotal: Int
+
+        private enum CodingKeys: String, CodingKey {
+            case id, name, date, endDate, distance, duration, movingSeconds, maxSpeed, avgSpeed, estimatedGallons,
+                 vehicleName, vehicleMpg, scheduledDeparture, scheduledArrival, divertedFromName,
+                 matchedPolyline, matchedFraction, usedRouteMatching, routeEncoded, journeyId, legIndex, legTotal
+        }
+        /// Written by hand because the synthesized version leaves nil fields out, and the server reads
+        /// a missing field as "unchanged": removing a trip's schedule would never reach it.
+        func encode(to encoder: Encoder) throws {
+            var c = encoder.container(keyedBy: CodingKeys.self)
+            try c.encode(id, forKey: .id)
+            try c.encode(name, forKey: .name)
+            try c.encode(date, forKey: .date)
+            try c.encode(endDate, forKey: .endDate)
+            try c.encode(distance, forKey: .distance)
+            try c.encode(duration, forKey: .duration)
+            try c.encode(movingSeconds, forKey: .movingSeconds)
+            try c.encode(maxSpeed, forKey: .maxSpeed)
+            try c.encode(avgSpeed, forKey: .avgSpeed)
+            try c.encode(estimatedGallons, forKey: .estimatedGallons)
+            try c.encode(vehicleName, forKey: .vehicleName)
+            try c.encode(vehicleMpg, forKey: .vehicleMpg)
+            try c.encode(scheduledDeparture, forKey: .scheduledDeparture)
+            try c.encode(scheduledArrival, forKey: .scheduledArrival)
+            try c.encode(divertedFromName, forKey: .divertedFromName)
+            try c.encode(matchedPolyline, forKey: .matchedPolyline)
+            try c.encode(matchedFraction, forKey: .matchedFraction)
+            try c.encode(usedRouteMatching, forKey: .usedRouteMatching)
+            try c.encode(routeEncoded, forKey: .routeEncoded)
+            try c.encode(journeyId, forKey: .journeyId)
+            try c.encode(legIndex, forKey: .legIndex)
+            try c.encode(legTotal, forKey: .legTotal)
+        }
+    }
+
+    static func patchTripDetails(_ patch: TripDetailsPatch) async throws {
+        noteCapabilities(try await request("PATCH", "/api/trips", body: try await encodeOffMain(patch)))
+    }
+
     static func patchTripPaidBy(id: String, paidBy: String) async throws {
         let body = try JSONEncoder.api.encode(["id": id, "paidBy": paidBy])
         _ = try await request("PATCH", "/api/trips", body: body)
@@ -76,26 +141,6 @@ struct APIClient {
     static func patchTripStops(id: String, stops: [RouteStop]) async throws {
         struct Body: Codable { let id: String; let stops: [RouteStop] }
         let body = try JSONEncoder.api.encode(Body(id: id, stops: stops))
-        _ = try await request("PATCH", "/api/trips", body: body)
-    }
-
-    /// Push the rewritten geometry + stats after a trip is trimmed (start/end recomputed), including
-    /// the new endpoint coordinates & addresses so the web map/labels stay consistent.
-    static func patchTripTrim(id: String, date: String, distance: Double, duration: Int,
-                              startAddress: String, endAddress: String,
-                              startLat: Double, startLng: Double, endLat: Double, endLng: Double,
-                              routeEncoded: String) async throws {
-        struct Body: Codable {
-            let id: String; let date: String; let distance: Double; let duration: Int
-            let startAddress: String; let endAddress: String
-            let startLat: Double; let startLng: Double; let endLat: Double; let endLng: Double
-            let routeEncoded: String
-        }
-        let body = try JSONEncoder.api.encode(Body(
-            id: id, date: date, distance: distance, duration: duration,
-            startAddress: startAddress, endAddress: endAddress,
-            startLat: startLat, startLng: startLng, endLat: endLat, endLng: endLng,
-            routeEncoded: routeEncoded))
         _ = try await request("PATCH", "/api/trips", body: body)
     }
 
@@ -263,11 +308,7 @@ nonisolated struct APITrip: Codable, Identifiable {
     let stops: [RouteStop]?
     let gasEntries: [APIGasEntry]?
 
-    var parsedDate: Date {
-        let f = ISO8601DateFormatter()
-        f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        return f.date(from: date) ?? Date()
-    }
+    var parsedDate: Date { parseDate(date) ?? Date() }
 
     var tripCategory: TripCategory {
         TripCategory(rawValue: category) ?? .other
@@ -309,6 +350,7 @@ nonisolated struct APITripCreate: Codable {
     var legIndex: Int? = nil
     var legTotal: Int? = nil
     var isManualEntry: Bool? = nil
+    var divertedFromName: String? = nil
 }
 
 // MARK: Scheduled drives
@@ -380,11 +422,7 @@ nonisolated struct APIGasEntry: Codable, Identifiable {
     let odometer: Double?
     let vehicleName: String?
 
-    var parsedDate: Date {
-        let f = ISO8601DateFormatter()
-        f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        return f.date(from: date) ?? Date()
-    }
+    var parsedDate: Date { parseDate(date) ?? Date() }
 
     /// Resolve this entry's stored payer key against the live group list — see
     /// `PayerGroup.resolve(key:in:)`. Falls back to a neutral "Unknown" display so a fill-up whose

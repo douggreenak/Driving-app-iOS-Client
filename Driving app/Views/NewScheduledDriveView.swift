@@ -370,15 +370,39 @@ struct NewScheduledDriveView: View {
         drive.endAddress = endAddress
         drive.startLat = s.latitude; drive.startLng = s.longitude
         drive.endLat = e.latitude; drive.endLng = e.longitude
-        drive.departure = departure
+        let budget = arrival.timeIntervalSince(departure)
+        drive.departure = seriesDeparture(for: drive)
         drive.estimatedTravelTime = travel
-        drive.scheduledArrival = arrival
+        drive.scheduledArrival = drive.departure.addingTimeInterval(budget)
         drive.stops = pickedStops
         drive.repeatRule = repeatRule
         drive.category = category
         drive.paidByRaw = paidBy
         drive.vehicleName = vehicleName
         drive.notes = notes.isEmpty ? nil : notes
+    }
+
+    /// The series' new first departure. The form shows the occurrence that was opened, not the first
+    /// one, so storing the form's date would start the series there and delete every earlier
+    /// occurrence. Instead the first departure moves by as many days as the user moved the occurrence,
+    /// and takes the new time of day.
+    private func seriesDeparture(for drive: ScheduledDrive) -> Date {
+        guard drive.repeatRule != .none, repeatRule != .none, let shown = occurrenceDate else { return departure }
+        let cal = Calendar.current
+        let days = cal.dateComponents([.day], from: cal.startOfDay(for: shown), to: cal.startOfDay(for: departure)).day ?? 0
+        let time = cal.dateComponents([.hour, .minute], from: departure)
+        func moved(_ d: Date) -> Date {
+            let day = cal.date(byAdding: .day, value: days, to: d) ?? d
+            return cal.date(bySettingHour: time.hour ?? 0, minute: time.minute ?? 0, second: 0, of: day) ?? day
+        }
+        // Deleted and canceled occurrences are remembered by exact time; move them along, or they
+        // would all come back.
+        let first = moved(drive.departure)
+        if first != drive.departure {
+            drive.skippedOccurrences = drive.skippedOccurrences.map(moved)
+            drive.canceledOccurrences = drive.canceledOccurrences.map(moved)
+        }
+        return first
     }
 
     private func makeDrive(s: CLLocationCoordinate2D, e: CLLocationCoordinate2D, travel: Int, repeatOverride: RepeatRule?) -> ScheduledDrive {

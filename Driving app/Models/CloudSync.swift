@@ -71,6 +71,7 @@ nonisolated struct RemoteTripFull: Decodable {
     let legTotal: Int?
     let isManualEntry: Bool?
     let stops: [RouteStop]?
+    let divertedFromName: String?
 }
 
 private nonisolated struct RemoteTripsPage: Decodable { let items: [RemoteTripFull]; let total: Int }
@@ -118,8 +119,9 @@ private nonisolated struct RemoteSettingsEnvelope: Decodable {
 /// Rules (the data is irreplaceable, so these are non-negotiable):
 ///  • ADDITIVE ONLY. Nothing local is ever deleted or overwritten by a pull; remote rows are only
 ///    inserted when no local match exists. Local-only rows are pushed up.
-///  • Settings are pulled ONCE (so a fresh install can't overwrite the real cloud settings with
-///    defaults); after that the phone is the source of truth and pushes.
+///  • Settings, and payer groups' names/icons, are compared with what both sides last agreed on:
+///    whatever changed on the phone is pushed, whatever changed only on the web is applied here.
+///  • Cars and places deleted or renamed here are remembered until the cloud copy has followed.
 ///  • A failed step never aborts the others and never discards anything.
 @MainActor
 enum CloudSync {
@@ -214,58 +216,158 @@ enum CloudSync {
     // MARK: Trips — push edits
 
     private static let editSigKey = "cloud.tripEditSignatures.v1"
+    private static let detailSigKey = "cloud.tripDetailSignatures.v1"
+    /// Most detail updates sent per pass: the first one after this feature arrived covers every trip.
+    private static let detailBatch = 25
 
-    /// A fingerprint of every field of a trip the web API lets a client change after creation.
+    /// What the cloud was last known to hold, per remote id. Kept in memory and written through, so two
+    /// overlapping steps can't save stale copies over each other's entries.
+    private static var editSigs = (UserDefaults.standard.dictionary(forKey: editSigKey) as? [String: String]) ?? [:]
+    private static var detailSigs = (UserDefaults.standard.dictionary(forKey: detailSigKey) as? [String: String]) ?? [:]
+    private static func saveSigs() {
+        UserDefaults.standard.set(editSigs, forKey: editSigKey)
+        UserDefaults.standard.set(detailSigs, forKey: detailSigKey)
+    }
+    /// Never equal to a real signature, so the trip counts as edited until it is pushed.
+    private static let staleSig = "stale"
+
+    private static func stopsText(_ stops: [RouteStop]) -> String {
+        let e = JSONEncoder(); e.outputFormatting = .sortedKeys
+        return (try? e.encode(stops)).map { String(decoding: $0, as: UTF8.self) } ?? ""
+    }
+
+    /// A fingerprint of the fields that the web can edit too.
     static func editSignature(_ t: DriveTrip) -> String {
-        let stops = (try? JSONEncoder().encode(t.stops)).map { String(decoding: $0, as: UTF8.self) } ?? ""
-        return [t.categoryRaw, t.notes ?? "", t.isFavorite ? "1" : "0", t.paidByRaw,
-                String(Int(t.date.timeIntervalSince1970)), t.startAddress, t.endAddress,
-                String(t.startLat), String(t.startLng), String(t.endLat), String(t.endLng), stops]
+        [t.categoryRaw, t.notes ?? "", t.isFavorite ? "1" : "0", t.paidByRaw,
+         String(Int(t.date.timeIntervalSince1970)), t.startAddress, t.endAddress,
+         String(t.startLat), String(t.startLng), String(t.endLat), String(t.endLng), stopsText(t.stops)]
             .joined(separator: "\u{1F}")
     }
 
-    /// Pushes edits made on the phone (category, notes, favorite, payer, stops, destination…) to trips
-    /// that are already in the cloud. The first time a trip is seen it is only fingerprinted (its
-    /// current state is taken as already-in-sync); after that, any change gets PATCHed up — BEFORE the
-    /// pull step runs, so a phone-side edit can never be reverted by the cloud's older copy.
+    /// A fingerprint of everything else that can change after a trip is recorded; only the phone edits it.
+    static func detailSignature(_ t: DriveTrip) -> String {
+        func s(_ d: Date?) -> String { d.map { String(Int($0.timeIntervalSince1970)) } ?? "" }
+        return [t.name ?? "", s(t.date), s(t.endDate), String(t.distance), String(t.duration), String(t.movingSeconds),
+                String(t.maxSpeed), String(t.avgSpeed), String(t.estimatedGallons), t.vehicleName ?? "",
+                t.vehicleMpg.map { String($0) } ?? "", s(t.scheduledDeparture), s(t.scheduledArrival),
+                t.divertedFromName ?? "", String(t.matchedFraction), t.usedRouteMatching ? "1" : "0",
+                t.journeyID?.uuidString ?? "", String(t.legIndex), String(t.legTotal)]
+            .joined(separator: "\u{1F}")
+    }
+
+    /// Fingerprints stored before stops were encoded with sorted keys can differ for the same stops.
+    private static func sameEdit(_ stored: String, _ current: String) -> Bool {
+        if stored == current { return true }
+        var parts = stored.components(separatedBy: "\u{1F}")
+        guard let last = parts.last, last.count > 2,
+              let stops = try? JSONDecoder().decode([RouteStop].self, from: Data(last.utf8)) else { return false }
+        parts[parts.count - 1] = stopsText(stops)
+        return parts.joined(separator: "\u{1F}") == current
+    }
+
+    /// Fingerprints of a trip at one moment. Take them together with the payload, BEFORE a request:
+    /// taking them afterwards marked anything edited while the request was running as already sent.
+    struct Snapshot { fileprivate let edit: String, details: String }
+    static func snapshot(_ t: DriveTrip) -> Snapshot { .init(edit: editSignature(t), details: detailSignature(t)) }
+
+    /// The cloud now holds the trip as it was when `sent` was taken.
+    static func recordCreated(_ remoteID: String, sent: Snapshot, includesDetails: Bool) {
+        editSigs[remoteID] = sent.edit
+        detailSigs[remoteID] = includesDetails ? sent.details : staleSig
+        saveSigs()
+    }
+
+    /// The web's version of the editable fields was just copied onto this trip.
     static func recordEditSignature(_ t: DriveTrip) {
         guard let id = t.remoteID else { return }
-        var sigs = (UserDefaults.standard.dictionary(forKey: editSigKey) as? [String: String]) ?? [:]
-        sigs[id] = editSignature(t)
-        UserDefaults.standard.set(sigs, forKey: editSigKey)
+        editSigs[id] = editSignature(t)
+        saveSigs()
     }
 
     /// True when the phone has changed this trip since the last successful PATCH (or first sighting).
     /// A pull must never overwrite such a trip with the cloud's older copy: the edit is still queued
     /// and would otherwise be reverted *and* re-fingerprinted as "in sync", losing it for good.
     static func hasUnpushedEdit(_ t: DriveTrip) -> Bool {
-        guard let id = t.remoteID,
-              let sigs = UserDefaults.standard.dictionary(forKey: editSigKey) as? [String: String],
-              let old = sigs[id] else { return false }
-        return old != editSignature(t)
+        guard let id = t.remoteID, let old = editSigs[id] else { return false }
+        return !sameEdit(old, editSignature(t))
     }
 
+    /// Pushes edits made on the phone to trips that are already in the cloud — BEFORE the pull step
+    /// runs, so a phone-side edit can never be reverted by the cloud's older copy. The first time a trip
+    /// is seen its web-editable fields are only fingerprinted (taken as already in sync).
     static func pushLocalEdits(_ ctx: ModelContext) async throws {
-        let trips = ((try? ctx.fetch(FetchDescriptor<DriveTrip>(predicate: #Predicate { $0.synced }))) ?? [])
-        var sigs = (UserDefaults.standard.dictionary(forKey: editSigKey) as? [String: String]) ?? [:]
+        let trips = ((try? ctx.fetch(FetchDescriptor<DriveTrip>(
+            predicate: #Predicate { $0.synced }, sortBy: [SortDescriptor(\.date, order: .reverse)]))) ?? [])
         var firstError: Error?
+        var detailsSent = 0
         for (n, t) in trips.enumerated() {
             if n % 40 == 39 { await Task.yield() }
-            guard let id = t.remoteID else { continue }
-            let sig = editSignature(t)
-            guard let old = sigs[id] else { sigs[id] = sig; continue }
-            if old == sig { continue }
+            // The trip may have been deleted during one of the awaits.
+            guard !t.isDeleted, t.modelContext != nil, let id = t.remoteID else { continue }
+            if editSigs[id] == nil { editSigs[id] = editSignature(t) }
             do {
-                try await APIClient.patchTripFields(.init(
-                    id: id, isFavorite: t.isFavorite, category: t.categoryRaw, notes: t.notes ?? "",
-                    paidBy: t.paidByRaw, date: stamp(t.date), startAddress: t.startAddress,
-                    endAddress: t.endAddress, startLat: t.startLat, startLng: t.startLng,
-                    endLat: t.endLat, endLng: t.endLng, stops: t.stops))
-                sigs[id] = sig
+                try await pushEdit(t, id: id)
+                guard t.modelContext != nil, detailSigs[id] != detailSignature(t),
+                      detailsSent < detailBatch, APIClient.serverStoresTripDetails != false else { continue }
+                detailsSent += 1
+                try await pushDetails(t, id: id)
             } catch { firstError = firstError ?? error }
         }
-        UserDefaults.standard.set(sigs, forKey: editSigKey)
+        saveSigs()
         if let firstError { throw firstError }
+    }
+
+    /// Push one trip's edits right away, after a change made on its page. Anything that fails is
+    /// retried by the next sync pass.
+    static func pushEdits(for t: DriveTrip) async {
+        guard t.modelContext != nil, let id = t.remoteID else { return }
+        try? await pushEdit(t, id: id)
+        if t.modelContext != nil, detailSigs[id] != detailSignature(t) { try? await pushDetails(t, id: id) }
+    }
+
+    private static func pushEdit(_ t: DriveTrip, id: String) async throws {
+        let sig = editSignature(t)
+        guard let old = editSigs[id], !sameEdit(old, sig) else { return }
+        do {
+            try await APIClient.patchTripFields(.init(
+                id: id, isFavorite: t.isFavorite, category: t.categoryRaw, notes: t.notes ?? "",
+                paidBy: t.paidByRaw, date: stamp(t.date), startAddress: t.startAddress,
+                endAddress: t.endAddress, startLat: t.startLat, startLng: t.startLng,
+                endLat: t.endLat, endLng: t.endLng, stops: t.stops))
+            editSigs[id] = sig
+            saveSigs()
+        } catch APIClient.APIError.http(404) {
+            // Deleted on the web but edited here since: keep the edit, as with scheduled drives. The next
+            // pass uploads the trip again instead of failing on it forever.
+            editSigs[id] = nil; detailSigs[id] = nil
+            saveSigs()
+            guard t.modelContext != nil, t.remoteID == id else { return }
+            t.remoteID = nil
+            t.synced = false
+            try? t.modelContext?.save()
+        }
+    }
+
+    private static func pushDetails(_ t: DriveTrip, id: String) async throws {
+        guard t.remoteID == id else { return }
+        let sig = detailSignature(t)
+        do {
+            try await APIClient.patchTripDetails(.init(
+                id: id, name: t.name, date: stamp(t.date), endDate: stamp(t.endDate),
+                distance: t.distance, duration: max(1, (t.duration + 30) / 60), movingSeconds: t.movingSeconds,
+                maxSpeed: t.maxSpeed, avgSpeed: t.avgSpeed, estimatedGallons: t.estimatedGallons,
+                vehicleName: t.vehicleName, vehicleMpg: t.vehicleMpg,
+                scheduledDeparture: t.scheduledDeparture.map(stamp), scheduledArrival: t.scheduledArrival.map(stamp),
+                divertedFromName: t.divertedFromName,
+                matchedPolyline: t.matchedPolyline?.base64EncodedString(), matchedFraction: t.matchedFraction,
+                usedRouteMatching: t.usedRouteMatching, routeEncoded: Polyline.encode(t.displayCoordinates),
+                journeyId: t.journeyID?.uuidString, legIndex: t.legIndex, legTotal: t.legTotal))
+            if APIClient.serverStoresTripDetails == true { detailSigs[id] = sig; saveSigs() }
+        } catch APIClient.APIError.http(404) {
+            // Deleted on the web, and not edited here: leave this phone's copy alone and stop asking.
+            detailSigs[id] = sig
+            saveSigs()
+        }
     }
 
     // MARK: Export / pull-down
@@ -316,30 +418,140 @@ enum CloudSync {
 
     // MARK: Payer groups
 
+    private static let payerSigKey = "cloud.payerSignatures.v1"
+
     private static func syncPayerGroups(_ ctx: ModelContext) async throws {
         let remote: [RemotePayer] = try await getJSON("/api/payer-groups")
         let local = (try? ctx.fetch(FetchDescriptor<PayerGroup>())) ?? []
-        let localKeys = Set(local.map(\.key)), remoteKeys = Set(remote.map(\.key))
+        let remoteByKey = Dictionary(remote.map { ($0.key, $0) }, uniquingKeysWith: { a, _ in a })
+        let localKeys = Set(local.map(\.key))
+        func wire(_ g: PayerGroup) -> RemotePayer {
+            RemotePayer(key: g.key, name: g.name, icon: g.icon, colorName: g.colorName,
+                        sortOrder: g.sortOrder, isBuiltIn: g.isBuiltIn, isArchived: g.isArchived)
+        }
+        func sig(_ p: RemotePayer) -> String {
+            [p.name, p.icon, p.colorName, String(p.sortOrder), p.isArchived ? "1" : "0"].joined(separator: "\u{1F}")
+        }
+        var agreed = (UserDefaults.standard.dictionary(forKey: payerSigKey) as? [String: String]) ?? [:]
+        defer { UserDefaults.standard.set(agreed, forKey: payerSigKey) }
+        // On a fresh install the local groups are just the seeded defaults, so the cloud's win. On one
+        // that has synced before, a difference is a rename or removal that was never sent.
+        let isFresh = !UserDefaults.standard.bool(forKey: settingsPulledKey)
+
         for r in remote where !localKeys.contains(r.key) {
             let g = PayerGroup(key: r.key, name: r.name, icon: r.icon, colorName: r.colorName,
                                sortOrder: r.sortOrder, isBuiltIn: r.isBuiltIn)
             g.isArchived = r.isArchived
             ctx.insert(g)
+            agreed[r.key] = sig(r)
+        }
+        for l in local {
+            let mine = sig(wire(l))
+            if let r = remoteByKey[l.key] {
+                if sig(r) == mine { agreed[l.key] = mine; continue }
+                if agreed[l.key] == mine || (agreed[l.key] == nil && isFresh) {
+                    l.name = r.name; l.icon = r.icon; l.colorName = r.colorName
+                    l.sortOrder = r.sortOrder; l.isArchived = r.isArchived
+                    agreed[l.key] = sig(r)
+                    continue
+                }
+            }
+            try await send("POST", "/api/payer-groups", wire(l))   // creates or updates, by key
+            agreed[l.key] = mine
         }
         try? ctx.save()
-        for l in local where !remoteKeys.contains(l.key) {
-            try await send("POST", "/api/payer-groups", RemotePayer(
-                key: l.key, name: l.name, icon: l.icon, colorName: l.colorName,
-                sortOrder: l.sortOrder, isBuiltIn: l.isBuiltIn, isArchived: l.isArchived))
+    }
+
+    // MARK: Cars and places — deletes and renames
+    //
+    // Neither has a cloud id on this phone; they are matched by name. So a delete or rename has to be
+    // remembered by the old name until the cloud row has been dealt with, or the next pull takes that row
+    // for something new and brings the old one back.
+
+    private static let deletedVehiclesKey = "cloud.deletedVehicles.v1"
+    private static let deletedPlacesKey = "cloud.deletedPlaces.v1"
+    private static let renamedVehiclesKey = "cloud.renamedVehicles.v1"
+
+    private static func nameKey(_ s: String) -> String { s.trimmingCharacters(in: .whitespaces).lowercased() }
+    private static func update(_ key: String, _ change: (inout Set<String>) -> Void) {
+        var s = set(key); change(&s); store(s, key)
+    }
+    /// Old name → current name.
+    private static var renamedVehicles: [String: String] {
+        get { (UserDefaults.standard.dictionary(forKey: renamedVehiclesKey) as? [String: String]) ?? [:] }
+        set { UserDefaults.standard.set(newValue, forKey: renamedVehiclesKey) }
+    }
+
+    /// Call when the user deletes a car, then sync.
+    static func vehicleDeleted(_ name: String) {
+        var renames = renamedVehicles
+        let old = renames.filter { nameKey($0.value) == nameKey(name) }.map(\.key)
+        old.forEach { renames[$0] = nil }
+        renamedVehicles = renames
+        update(deletedVehiclesKey) { $0.formUnion(old + [nameKey(name)]) }
+    }
+
+    static func vehicleRenamed(from old: String, to new: String) {
+        guard nameKey(old) != nameKey(new) else { return }
+        var renames = renamedVehicles
+        for (k, v) in renames where nameKey(v) == nameKey(old) { renames[k] = new }
+        renames[nameKey(old)] = new
+        renames[nameKey(new)] = nil   // renamed back
+        renamedVehicles = renames
+    }
+
+    static func placeDeleted(_ label: String) {
+        update(deletedPlacesKey) { $0.insert(nameKey(label)) }
+    }
+
+    /// Send pending car/place deletes and renames now instead of at the next full sync.
+    static func pushCarsAndPlaces(_ ctx: ModelContext) {
+        Task {
+            // Not alongside a full sync: both would post the same new rows.
+            while running { try? await Task.sleep(for: .seconds(1)) }
+            running = true
+            defer { running = false }
+            try? await syncVehicles(ctx)
+            try? await syncPlaces(ctx)
         }
     }
 
     // MARK: Vehicles
 
     private static func syncVehicles(_ ctx: ModelContext) async throws {
-        let remote: [RemoteVehicle] = try await getJSON("/api/vehicles")
+        var remote: [RemoteVehicle] = try await getJSON("/api/vehicles")
         let local = (try? ctx.fetch(FetchDescriptor<Vehicle>())) ?? []
-        func k(_ s: String) -> String { s.trimmingCharacters(in: .whitespaces).lowercased() }
+        let k = nameKey
+        let here = Set(local.map { k($0.name) })
+
+        // Renamed here: rename the same cloud row.
+        for (old, new) in renamedVehicles where !here.contains(old) {
+            let row = remote.firstIndex { k($0.name) == old }
+            let alreadyThere = remote.contains { k($0.name) == k(new) }
+            if let row, let id = remote[row].id, let l = local.first(where: { k($0.name) == k(new) }) {
+                if alreadyThere {
+                    try await send("DELETE", "/api/vehicles", ["id": id])
+                    remote.remove(at: row)
+                } else {
+                    let v = RemoteVehicle(id: id, name: l.name, make: l.make, model: l.model, year: l.year,
+                                          tankSize: l.tankSize, avgMpg: l.avgMpg, lastFilledUp: l.lastFilledUp.map(stamp))
+                    try await send("PATCH", "/api/vehicles", v)
+                    remote[row] = v
+                }
+            }
+            if renamedVehicles[old] == new { renamedVehicles[old] = nil }
+        }
+        // Deleted here (unless a car with that name was added again since).
+        for name in set(deletedVehiclesKey) {
+            if !here.contains(name) {
+                for r in remote where k(r.name) == name {
+                    if let id = r.id { try await send("DELETE", "/api/vehicles", ["id": id]) }
+                }
+                remote.removeAll { k($0.name) == name }
+            }
+            update(deletedVehiclesKey) { $0.remove(name) }
+        }
+
         var localByName = Dictionary(local.map { (k($0.name), $0) }, uniquingKeysWith: { a, _ in a })
         let remoteNames = Set(remote.map { k($0.name) })
 
@@ -382,9 +594,17 @@ enum CloudSync {
     // MARK: Saved places
 
     private static func syncPlaces(_ ctx: ModelContext) async throws {
-        let remote: [RemotePlace] = try await getJSON("/api/saved-places")
+        var remote: [RemotePlace] = try await getJSON("/api/saved-places")
         let local = (try? ctx.fetch(FetchDescriptor<SavedPlace>())) ?? []
-        func k(_ s: String) -> String { s.trimmingCharacters(in: .whitespaces).lowercased() }
+        let k = nameKey
+        // Deleted here. A new place with the same label (Home, after moving) is posted below in its place.
+        for label in set(deletedPlacesKey) {
+            for r in remote where k(r.label) == label {
+                if let id = r.id { try await send("DELETE", "/api/saved-places", ["id": id]) }
+            }
+            remote.removeAll { k($0.label) == label }
+            update(deletedPlacesKey) { $0.remove(label) }
+        }
         let localKeys = Set(local.map { k($0.label) }), remoteKeys = Set(remote.map { k($0.label) })
         for r in remote where !localKeys.contains(k(r.label)) {
             ctx.insert(SavedPlace(label: r.label, address: r.address, lat: r.lat, lng: r.lng,
@@ -400,29 +620,53 @@ enum CloudSync {
 
     // MARK: Settings
 
-    private nonisolated struct SettingsPush: Encodable {
-        let monthlyBudget: Double, distanceUnit: String, fuelPricePerGallon: Double, defaultPaidBy: String
+    private nonisolated struct SettingsValues: Codable, Equatable {
+        var monthlyBudget: Double, distanceUnit: String, fuelPricePerGallon: Double, defaultPaidBy: String
     }
+    private static let settingsAgreedKey = "cloud.settingsAgreed.v1"
 
+    /// Field by field: what changed on the phone since both sides last agreed is pushed, everything else
+    /// takes the server's value. It used to push all of the phone's settings every pass, which silently
+    /// undid any change made on the web.
     private static func syncSettings(_ ctx: ModelContext) async throws {
         guard let local = (try? ctx.fetch(FetchDescriptor<UserSettings>()))?.first else { return }
-        if !UserDefaults.standard.bool(forKey: settingsPulledKey) {
-            let env: RemoteSettingsEnvelope = try await getJSON("/api/settings")
-            let s = env.settings
-            if let v = s.monthlyBudget { local.monthlyBudget = v }
-            if let v = s.distanceUnit { local.distanceUnit = v }
-            if let v = s.fuelPricePerGallon { local.fuelPricePerGallon = v }
-            if let v = s.defaultPaidBy { local.defaultPaidByRaw = v }
-            try? ctx.save()
-            UserDefaults.standard.set(true, forKey: settingsPulledKey)
-            return
+        let env: RemoteSettingsEnvelope = try await getJSON("/api/settings")
+        // Read after the await, so a change made meanwhile counts as the phone's.
+        let mine = SettingsValues(monthlyBudget: local.monthlyBudget, distanceUnit: local.distanceUnit,
+                                  fuelPricePerGallon: local.fuelPricePerGallon, defaultPaidBy: local.defaultPaidByRaw)
+        let s = env.settings
+        let theirs = SettingsValues(monthlyBudget: s.monthlyBudget ?? mine.monthlyBudget,
+                                    distanceUnit: s.distanceUnit ?? mine.distanceUnit,
+                                    fuelPricePerGallon: s.fuelPricePerGallon ?? mine.fuelPricePerGallon,
+                                    defaultPaidBy: s.defaultPaidBy ?? mine.defaultPaidBy)
+        let agreed = UserDefaults.standard.data(forKey: settingsAgreedKey)
+            .flatMap { try? JSONDecoder().decode(SettingsValues.self, from: $0) }
+        var merged = theirs
+        if let agreed {
+            if mine.monthlyBudget != agreed.monthlyBudget { merged.monthlyBudget = mine.monthlyBudget }
+            if mine.distanceUnit != agreed.distanceUnit { merged.distanceUnit = mine.distanceUnit }
+            if mine.fuelPricePerGallon != agreed.fuelPricePerGallon { merged.fuelPricePerGallon = mine.fuelPricePerGallon }
+            if mine.defaultPaidBy != agreed.defaultPaidBy { merged.defaultPaidBy = mine.defaultPaidBy }
+        } else if UserDefaults.standard.bool(forKey: settingsPulledKey) {
+            merged = mine   // synced before, by a version that kept no record: the phone was the authority
         }
-        try await send("PUT", "/api/settings", SettingsPush(
-            monthlyBudget: local.monthlyBudget, distanceUnit: local.distanceUnit,
-            fuelPricePerGallon: local.fuelPricePerGallon, defaultPaidBy: local.defaultPaidByRaw))
+        if merged != mine {
+            local.monthlyBudget = merged.monthlyBudget
+            local.distanceUnit = merged.distanceUnit
+            local.fuelPricePerGallon = merged.fuelPricePerGallon
+            local.defaultPaidByRaw = merged.defaultPaidBy
+            try? ctx.save()
+        }
+        UserDefaults.standard.set(true, forKey: settingsPulledKey)
+        if merged != theirs { try await send("PUT", "/api/settings", merged) }
+        UserDefaults.standard.set(try? JSONEncoder().encode(merged), forKey: settingsAgreedKey)
     }
 
     // MARK: Trips — restore
+
+    private static let unknownTripsKey = "cloud.sawUnknownTrips.v1"
+    /// The Trips refresh saw a cloud trip this phone doesn't have: look through the whole list next time.
+    static func noteUnknownTrips() { UserDefaults.standard.set(true, forKey: unknownTripsKey) }
 
     private static func restoreTrips(_ ctx: ModelContext) async throws {
         // Cheap probe first: the total, without any bulky columns.
@@ -434,12 +678,13 @@ enum CloudSync {
         var knownRemote = Set(local.compactMap(\.remoteID))
         // Only a hint: local remoteIDs the server has since deleted (web dashboard) make this
         // undercount, so the page walk below never uses it as its stop condition.
-        let missing = probe.total - knownRemote.count
+        let missing = probe.total - knownRemote.count - pendingTripDeletes().count
+        let walkAll = UserDefaults.standard.bool(forKey: unknownTripsKey)
         // Also walk the cloud list when this phone has trips with no cloud id — an upload that landed
         // on the server but whose reply never got back (weak signal) must be LINKED to its cloud row
         // rather than uploaded a second time.
         let hasUnlinked = local.contains { $0.remoteID == nil }
-        guard missing > 0 || hasUnlinked else { return }
+        guard missing > 0 || hasUnlinked || walkAll else { return }
 
         // Local trips that never got a remote id but ARE on the server (an upload that succeeded
         // but wasn't recorded) are linked instead of duplicated.
@@ -457,9 +702,12 @@ enum CloudSync {
             let result: RemoteTripsPage = try await getJSON("/api/trips?full=true&page=\(page)&pageSize=\(pageSize)")
             if result.items.isEmpty { break }
             var newOnPage = 0
+            var oldestOnPage = Date.distantFuture
             let deleting = pendingTripDeletes()
-            for r in result.items where !knownRemote.contains(r.id) && !deleting.contains(r.id) {
+            for r in result.items {
                 guard let date = parseDate(r.date) else { continue }
+                oldestOnPage = min(oldestOnPage, date)
+                guard !knownRemote.contains(r.id), !deleting.contains(r.id) else { continue }
                 newOnPage += 1
                 if let dup = unlinked[key(date, r.startLat, r.startLng)] {
                     dup.remoteID = r.id; dup.synced = true
@@ -468,6 +716,8 @@ enum CloudSync {
                     // The cloud row exists but may have been created without its track (the reply
                     // that would have triggered the upload never arrived) — queue it.
                     markTrackPending(r.id)
+                    // Same for anything edited here since that upload.
+                    editSigs[r.id] = staleSig; detailSigs[r.id] = staleSig
                     continue
                 }
                 insertTrip(r, date: date, journeyIDs: &journeyIDs, into: ctx)
@@ -475,10 +725,16 @@ enum CloudSync {
                 status.tripsRestoredThisRun += 1
             }
             try? ctx.save()
+            saveSigs()
             page += 1
-            if newOnPage == 0 && unlinked.isEmpty && inserted >= missing { break }
+            // Newest first, so once a page reaches back past the oldest unlinked trip its cloud row isn't
+            // there. Waiting for every one to be found downloaded the entire history, on every sync, for
+            // as long as a single trip was waiting to upload.
+            let pastUnlinked = unlinked.values.allSatisfy { $0.date.timeIntervalSince(oldestOnPage) > 60 }
+            if !walkAll && newOnPage == 0 && pastUnlinked && inserted >= missing { break }
             await Task.yield()
         }
+        UserDefaults.standard.set(false, forKey: unknownTripsKey)
         status.pendingPointDownloads = max(0, status.pendingPointDownloads)
         recomputeLayovers(ctx)
     }
@@ -512,6 +768,7 @@ enum CloudSync {
         }
         trip.legIndex = r.legIndex ?? 0
         trip.legTotal = r.legTotal ?? 1
+        trip.divertedFromName = r.divertedFromName
         trip.remoteID = r.id
         trip.synced = true
         // Without a stored snapped route, fall back to the lightweight encoded polyline for display.
@@ -520,6 +777,9 @@ enum CloudSync {
             trip.matchedPolyline = try? JSONEncoder().encode(coords.map { [$0.latitude, $0.longitude] })
         }
         ctx.insert(trip)
+        // It matches the cloud by definition.
+        editSigs[r.id] = editSignature(trip)
+        detailSigs[r.id] = detailSignature(trip)
     }
 
     /// Connection time for restored journey legs = gap since the previous leg ended.
@@ -642,7 +902,10 @@ enum CloudSync {
         markTrackPending(rid)
         do {
             try await send("POST", "/api/trips/\(rid)/points", body)
-            var pending = set(pendingPointUploadsKey); pending.remove(rid); store(pending, pendingPointUploadsKey)
+            // Trimmed while this was uploading: leave it pending, the shorter track still has to go up.
+            if trip.modelContext == nil || trip.points.count == pts.count {
+                update(pendingPointUploadsKey) { $0.remove(rid) }
+            }
             forgetNoRemotePoints(rid)
         } catch {
             // Stays pending.

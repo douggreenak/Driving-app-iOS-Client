@@ -45,6 +45,47 @@ struct RecordedPoint: Codable, Equatable {
     }
 }
 
+/// Picks which samples of a long series to chart.
+enum Downsample {
+    /// At most about `limit` indices in order, keeping the first, the last, and the lowest and highest
+    /// value of every stretch, so short stops and top speeds stay visible.
+    static func indices(count: Int, limit: Int, value: (Int) -> Double) -> [Int] {
+        guard count > limit, limit >= 4 else { return Array(0..<max(count, 0)) }
+        let buckets = (limit - 2) / 2
+        var out = [0]
+        for b in 0..<buckets {
+            let lo = 1 + b * (count - 2) / buckets, hi = 1 + (b + 1) * (count - 2) / buckets
+            guard lo < hi else { continue }
+            var low = lo, high = lo
+            for i in lo..<hi {
+                if value(i) < value(low) { low = i }
+                if value(i) > value(high) { high = i }
+            }
+            out.append(min(low, high))
+            if low != high { out.append(max(low, high)) }
+        }
+        out.append(count - 1)
+        return out
+    }
+}
+
+/// The one rule for whether the hop between two fixes is real driving or a GPS glitch.
+enum TrackMath {
+    /// Judged by the speed the hop implies (up to ~60 m/s, 134 mph, plus slack for fix error), not by a
+    /// flat 500 m: that dropped every real gap over 500 m — about 15 s without signal on a highway —
+    /// from distance and fuel, while accepting a 400 m jump within one second.
+    nonisolated static func isPlausible(meters: Double, seconds: TimeInterval) -> Bool {
+        meters <= 60 * max(seconds, 1) + 50
+    }
+
+    /// Metres between two consecutive fixes, or nil for a glitch.
+    nonisolated static func step(from a: RecordedPoint, to b: RecordedPoint) -> Double? {
+        let m = CLLocation(latitude: a.lat, longitude: a.lng)
+            .distance(from: CLLocation(latitude: b.lat, longitude: b.lng))
+        return isPlausible(meters: m, seconds: b.t.timeIntervalSince(a.t)) ? m : nil
+    }
+}
+
 extension CLLocationCoordinate2D {
     func distanceMeters(to other: CLLocationCoordinate2D) -> Double {
         CLLocation(latitude: latitude, longitude: longitude)

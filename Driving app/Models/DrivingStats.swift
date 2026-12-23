@@ -138,7 +138,7 @@ struct DrivingStats {
             if let delay = t.delaySeconds {
                 scheduledCount += 1
                 totalDelaySeconds += delay
-                if abs(delay) <= 90 { onTimeCount += 1 }
+                if delay <= 90 { onTimeCount += 1 }  // early is on time, as in `RouteStats`
             }
         }
 

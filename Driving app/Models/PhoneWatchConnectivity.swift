@@ -3,14 +3,6 @@ import Foundation
 // Notification names are always available so the live-tracking view can observe them on any
 // platform; the WatchConnectivity machinery below is iOS-only.
 extension Notification.Name {
-    /// Posted when the watch asks the phone to start a scheduled drive; `userInfo["id"]` is its UUID.
-    static let startDriveFromWatch = Notification.Name("startDriveFromWatch")
-    /// The watch asked to end the in-progress drive.
-    static let endDriveFromWatch = Notification.Name("endDriveFromWatch")
-    /// The watch marked the current stop reached (advance to the next leg).
-    static let arriveStopFromWatch = Notification.Name("arriveStopFromWatch")
-    /// The watch asked to resume the next leg after a stop.
-    static let startNextLegFromWatch = Notification.Name("startNextLegFromWatch")
     /// The watch just opened / became reachable and wants the latest drives, stats and live frame now.
     static let watchRequestedSync = Notification.Name("watchRequestedSync")
 }
@@ -190,14 +182,18 @@ final class PhoneWatchConnectivity: NSObject, WCSessionDelegate {
     /// reachable) or a queued user-info transfer (it wasn't — see `didReceiveUserInfo` below).
     private func handleAction(_ message: [String: Any]) {
         guard let action = message["action"] as? String else { return }
+        // Handled by the model, not by a view: the app may have been launched in the background by this
+        // very message, with no view yet to hear a notification.
+        let drive = ActiveDriveController.shared
+        let sentAt = (message["sentAt"] as? Double).map(Date.init(timeIntervalSince1970:))
         switch action {
         case "start":
-            if let id = message["id"] as? String {
-                NotificationCenter.default.post(name: .startDriveFromWatch, object: nil, userInfo: ["id": id])
-            }
-        case "end":     NotificationCenter.default.post(name: .endDriveFromWatch, object: nil)
-        case "arrive":  NotificationCenter.default.post(name: .arriveStopFromWatch, object: nil)
-        case "nextLeg": NotificationCenter.default.post(name: .startNextLegFromWatch, object: nil)
+            if let id = message["id"] as? String { drive.handleStartFromWatch(id: id, sentAt: sentAt) }
+        case "end":
+            drive.handleEndFromWatch(
+                driveStart: (message["driveStart"] as? Double).map(Date.init(timeIntervalSince1970:)), sentAt: sentAt)
+        case "arrive":  drive.handleArriveFromWatch()
+        case "nextLeg": drive.handleStartNextLegFromWatch()
         case "hello":   NotificationCenter.default.post(name: .watchRequestedSync, object: nil)
         default: break
         }

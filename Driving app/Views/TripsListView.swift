@@ -293,10 +293,11 @@ struct TripsListView: View {
 
     private func delete(_ trip: DriveTrip) {
         Haptics.warning()
+        // Being continued by the drive in progress, which replaces it when saved.
+        if ActiveDriveController.shared.isResuming(trip) { ActiveDriveController.shared.restore(); return }
         let jid = trip.journeyID
-        if let remoteID = trip.remoteID {
-            Task { try? await APIClient.deleteTrip(id: remoteID) }
-        }
+        // Remembered until the server confirms, so a delete made offline can't be undone by a sync.
+        if let remoteID = trip.remoteID { Task { await CloudSync.deleteRemoteTrip(remoteID) } }
         context.delete(trip)
         try? context.save()
         // Renumber the rest of the journey (or demote a lone survivor to a standalone trip).

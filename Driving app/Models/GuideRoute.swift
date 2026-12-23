@@ -46,6 +46,17 @@ final class GuideRoute {
     private static let offRouteMeters = 60.0
     /// Re-fetch after this much movement even while on route, so the ETA tracks live traffic.
     private static let trafficRefreshMeters = 2000.0
+    /// …or once the time is about to go stale (`LocationTracker` trusts it for 180 s). In slow traffic
+    /// 2 km takes longer than that, and the ETA kept flipping to a crude speed-based guess.
+    private static let trafficRefreshSeconds: TimeInterval = 150
+    /// Least time and movement between off-route re-routes. On a road Apple doesn't have, every new
+    /// route is "off" again within seconds, which used to mean near-constant requests.
+    private static let rerouteCooldown: TimeInterval = 20
+    private static let rerouteMeters = 100.0
+    private var lastFetchAt: Date?
+    /// The fix `offRouteCount` last looked at: the 1 s timer re-asks about the same position, and
+    /// counting those turned one bad fix into "off route".
+    private var lastCountedFix = -1
 
     /// Forget the route (leg changed, drive ended, diverted…).
     func clear() {
@@ -79,8 +90,11 @@ final class GuideRoute {
         guard !inFlight else { return }
         if let last = lastFetchFrom {
             let moved = from.distanceMeters(to: last)
-            let offRoute = offRouteCount >= 3
-            guard offRoute || moved >= Self.trafficRefreshMeters || coordinates.isEmpty && moved >= 100 else { return }
+            let age = lastFetchAt.map { Date().timeIntervalSince($0) } ?? .infinity
+            let offRoute = offRouteCount >= 3 && age >= Self.rerouteCooldown && moved >= Self.rerouteMeters
+            let staleTime = age >= Self.trafficRefreshSeconds && moved >= 50
+            guard offRoute || staleTime || moved >= Self.trafficRefreshMeters
+                    || coordinates.isEmpty && moved >= 100 else { return }
         }
         if let failed = lastFailedAt, Date().timeIntervalSince(failed) < 5 { return }
 
@@ -98,6 +112,7 @@ final class GuideRoute {
             else { return }
             guard let route, route.polyline.pointCount >= 2 else { lastFailedAt = Date(); return }
             lastFetchFrom = from
+            lastFetchAt = Date()
             lastFetchedTarget = dest
             lastFailedAt = nil
             coordinates = route.polyline.coordinates()
@@ -114,9 +129,8 @@ final class GuideRoute {
             }
             steps = built
             stepIndex = 0; lastSegment = 0; alongRoute = 0; offRouteCount = 0
-            tracker.appleMapsExpectedTravelTime = route.expectedTravelTime
-            tracker.appleMapsTravelTimeFetchDate = Date()
-            updateNextTurn(from: from)
+            tracker.setTravelTime(route.expectedTravelTime)
+            updateNextTurn(from: from, fix: lastCountedFix)
         }
     }
 
@@ -127,7 +141,8 @@ final class GuideRoute {
     /// while you were still short of A). Now the car's position is projected onto the route polyline,
     /// and a maneuver only counts as done once the car has actually passed it along the route; the
     /// distance shown is the distance along the road, not a straight line.
-    func updateNextTurn(from here: CLLocationCoordinate2D?) {
+    /// `fix` is `LocationTracker.fixCount`, so a repeated look at the same position isn't counted twice.
+    func updateNextTurn(from here: CLLocationCoordinate2D?, fix: Int) {
         guard let here else { return }
         guard coordinates.count >= 2, cumulative.count == coordinates.count else {
             nextTurn = nil; nextTurnMeters = nil
@@ -158,13 +173,14 @@ final class GuideRoute {
             if f.dist > Self.offRouteMeters {
                 // Don't advance along the line from a position that isn't on it: a loop/overpass
                 // projection onto a later segment would otherwise skip every turn in between.
-                offRouteCount += 1
+                if fix != lastCountedFix { offRouteCount += 1 }
             } else {
                 offRouteCount = 0
                 lastSegment = f.seg
                 alongRoute = max(alongRoute, f.along)   // never slides backward on GPS jitter
             }
         }
+        lastCountedFix = fix
         while stepIndex < steps.count, steps[stepIndex].offset <= alongRoute + 5 { stepIndex += 1 }
         if stepIndex < steps.count {
             nextTurn = steps[stepIndex].instruction

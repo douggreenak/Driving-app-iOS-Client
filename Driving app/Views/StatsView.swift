@@ -64,7 +64,12 @@ struct StatsView: View {
         // (the gas load, the refresh spinner, a tab flip each used to re-run the whole roll-up).
         var h = Hasher()
         h.combine(allTrips.count)
-        for t in allTrips { h.combine(t.date); h.combine(t.categoryRaw); h.combine(t.paidByRaw); h.combine(t.distance) }
+        // Every field `DrivingStats` reads; one left out shows old numbers after an edit to it.
+        for t in allTrips {
+            h.combine(t.date); h.combine(t.endDate); h.combine(t.duration); h.combine(t.distance)
+            h.combine(t.categoryRaw); h.combine(t.paidByRaw); h.combine(t.vehicleName)
+            h.combine(t.estimatedGallons); h.combine(t.maxSpeed); h.combine(t.scheduledArrival)
+        }
         for (k, v) in fillUps.sorted(by: { $0.key < $1.key }) { h.combine(k); h.combine(v) }
         let stats = memo.stats(token: h.finalize()) { DrivingStats(trips: allTrips, fillUps: fillUps) }
         let widgets = orderedWidgets.filter { !hiddenWidgets.contains($0) && isAvailable($0, stats) }

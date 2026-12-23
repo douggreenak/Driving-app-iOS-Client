@@ -584,6 +584,13 @@ struct DriveHomeView: View {
     }
 
     private func deleteSeries(_ drive: ScheduledDrive) {
+        // The drive being recorded still needs its schedule; same rule as the detail page.
+        if activeDrive.hasActiveDrive, activeDrive.context.scheduled?.id == drive.id {
+            Haptics.warning()
+            pendingDelete = nil
+            activeDrive.restore()
+            return
+        }
         Haptics.warning()
         let removedRemoteID = drive.remoteID
         // Recorded BEFORE the network call below, which may never reach the server (offline, or

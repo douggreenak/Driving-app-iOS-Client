@@ -573,6 +573,21 @@ final class ScheduledDrive {
         Int(estimatedArrival(now: now).timeIntervalSince(targetArrival(now: now)))
     }
 
+    /// The occurrence a drive started right now belongs to: the nearest one that isn't canceled or
+    /// deleted. Around midnight that can be yesterday's or tomorrow's — pinning the time of day to
+    /// today's date graded those about 24 hours early or late. A drive started nowhere near any
+    /// occurrence (a one-time drive reused on another day) is judged on its time of day alone.
+    func launchDeparture(now: Date = .now) -> Date {
+        let ref = statusReferenceDeparture(now: now)
+        if abs(ref.timeIntervalSince(now)) <= 12 * 3600 { return ref }
+        let cal = Calendar.current
+        let time = cal.dateComponents([.hour, .minute], from: departure)
+        return (-1...1).compactMap { offset -> Date? in
+            guard let day = cal.date(byAdding: .day, value: offset, to: now) else { return nil }
+            return cal.date(bySettingHour: time.hour ?? 0, minute: time.minute ?? 0, second: 0, of: day)
+        }.min { abs($0.timeIntervalSince(now)) < abs($1.timeIntervalSince(now)) } ?? now
+    }
+
     /// The arrival-budget the user set between departure and scheduled arrival.
     var arrivalBudget: TimeInterval { scheduledArrival.timeIntervalSince(departure) }
 

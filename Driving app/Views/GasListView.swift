@@ -11,6 +11,9 @@ struct GasListView: View {
     @State private var filterKey: String?
     @State private var pendingDelete: APIGasEntry?
     @State private var editingEntry: APIGasEntry?
+    /// Pumped-vs-estimated per fill-up id. Worked out once when the fill-ups or trips change; doing it in
+    /// each row went through every fill-up and trip again, parsing dates throughout, as the list scrolled.
+    @State private var comparisons: [String: FuelComparison] = [:]
     @Query(sort: \PayerGroup.sortOrder) private var payerGroups: [PayerGroup]
     @Query(sort: \DriveTrip.date) private var trips: [DriveTrip]
     @Environment(\.tabActivityToken) private var activityToken
@@ -155,6 +158,7 @@ struct GasListView: View {
             // revisited or the app returns to the foreground, not just the first time this view is
             // created — otherwise switching tabs and back could show stale entries until a relaunch.
             .task(id: activityToken) { await loadEntries() }
+            .task(id: comparisonToken) { comparisons = buildComparisons() }
             // The filter picker's options exclude archived groups, but `filterKey` is free-form
             // state — archiving the currently-filtered-to group (Settings → swipe to remove) left the
             // segmented control with NO segment highlighted at all while the list stayed filtered to
@@ -167,26 +171,42 @@ struct GasListView: View {
         }
     }
 
-    /// Compares what this fill-up actually pumped against what the app's speed-aware fuel model
+    private var comparisonToken: Int {
+        var h = Hasher()
+        for e in entries { h.combine(e.id); h.combine(e.date); h.combine(e.gallons); h.combine(e.vehicleName) }
+        for t in trips { h.combine(t.date); h.combine(t.vehicleName); h.combine(t.estimatedGallons) }
+        return h.finalize()
+    }
+
+    /// Compares what each fill-up actually pumped against what the app's speed-aware fuel model
     /// estimates the vehicle's recorded trips burned since its previous fill-up (or across all
-    /// history, if this is the first one on record for that vehicle).
-    private func fuelComparison(for entry: APIGasEntry) -> FuelComparison? {
-        guard let vehicleName = entry.vehicleName else { return nil }
-        let since = entries
-            .filter { $0.vehicleName == vehicleName && $0.id != entry.id && $0.parsedDate < entry.parsedDate }
-            .map(\.parsedDate)
-            .max()
-        let estimated = FuelModel.estimatedGallonsBurned(
-            vehicleName: vehicleName, since: since, through: entry.parsedDate, trips: trips)
-        guard estimated > 0.01 else { return nil }
-        return FuelComparison(pumped: entry.gallons, estimated: estimated)
+    /// history, if it is the first one on record for that vehicle).
+    private func buildComparisons() -> [String: FuelComparison] {
+        var out: [String: FuelComparison] = [:]
+        let tripsByCar = Dictionary(grouping: trips.filter { $0.vehicleName != nil }, by: { $0.vehicleName! })
+        for (car, fills) in Dictionary(grouping: entries.filter { $0.vehicleName != nil }, by: { $0.vehicleName! }) {
+            let carTrips = tripsByCar[car] ?? []  // oldest first, like the query
+            var next = 0, gallons = 0.0
+            // Same-moment fill-ups share the stretch since the one before them.
+            let groups = Dictionary(grouping: fills, by: \.parsedDate).sorted { $0.key < $1.key }
+            for (date, sameTime) in groups {
+                gallons = 0
+                while next < carTrips.count, carTrips[next].date <= date {
+                    gallons += carTrips[next].estimatedGallons
+                    next += 1
+                }
+                guard gallons > 0.01 else { continue }
+                for e in sameTime { out[e.id] = FuelComparison(pumped: e.gallons, estimated: gallons) }
+            }
+        }
+        return out
     }
 
     /// One tappable fill-up row → its detail page (kept as a helper so the `List` body stays cheap
     /// for the type-checker).
     private func gasLink(_ entry: APIGasEntry) -> some View {
         let payer = entry.payer(in: payerGroups)
-        let comparison = fuelComparison(for: entry)
+        let comparison = comparisons[entry.id]
         return NavigationLink {
             GasDetailView(entry: entry, payer: payer, comparison: comparison, allEntries: entries, trips: trips,
                           onChanged: { await loadEntries() })

@@ -76,11 +76,9 @@ enum FuelModel {
         out.reserveCapacity(points.count - 1)
         for i in 1..<points.count {
             let a = points[i - 1], b = points[i]
-            let meters = a.coordinate.distanceMeters(to: b.coordinate)
-            // Reject teleport spikes from bad GPS fixes, matching how live distance is
-            // accumulated — otherwise a single glitch inflates the fuel estimate and makes it
-            // disagree with the trip's measured distance.
-            guard meters < 500 else { continue }
+            // Reject teleport spikes from bad GPS fixes with the same rule as the measured distance,
+            // so the fuel estimate always agrees with it.
+            guard let meters = TrackMath.step(from: a, to: b) else { continue }
             let miles = meters / 1609.34
             guard miles > 0 else { continue }
             // Prefer measured GPS speed; fall back to distance/time if speed is missing.

@@ -3,15 +3,35 @@ import SwiftData
 import MapKit
 import AppIntents
 
+/// The one on-disk store, shared by the views, Siri/Shortcuts and background Watch launches.
+@MainActor
+enum AppStore {
+    static let container: ModelContainer = {
+        do {
+            return try ModelContainer(for: DriveTrip.self, TrackPoint.self, ScheduledDrive.self,
+                                      GasEntry.self, Vehicle.self, UserSettings.self, SavedPlace.self,
+                                      PayerGroup.self)
+        } catch {
+            fatalError("Couldn't open the drive database: \(error)")
+        }
+    }()
+}
+
 @main
 struct DriveTrackerApp: App {
+    init() {
+        #if canImport(WatchConnectivity) && os(iOS)
+        // Here rather than in a view, so an action from the Watch that launches the app in the
+        // background is received.
+        PhoneWatchConnectivity.shared.activate()
+        #endif
+    }
+
     var body: some Scene {
         WindowGroup {
             RootView()
         }
-        .modelContainer(for: [DriveTrip.self, TrackPoint.self, ScheduledDrive.self,
-                              GasEntry.self, Vehicle.self, UserSettings.self, SavedPlace.self,
-                              PayerGroup.self])
+        .modelContainer(AppStore.container)
     }
 }
 
@@ -69,11 +89,9 @@ struct ContentView: View {
     @Query private var settingsList: [UserSettings]
     @Query(sort: \SavedPlace.sortOrder) private var savedPlaces: [SavedPlace]
     @Query(sort: \PayerGroup.sortOrder) private var payerGroups: [PayerGroup]
-    /// A scheduled drive the watch asked us to start, presented as live tracking.
-    @State private var watchStart: WatchStartRequest?
-    /// Owns the currently-tracking (or minimized) drive for the whole app lifetime — see
+    /// The currently-tracking (or minimized) drive, for the whole app lifetime — see
     /// `ActiveDriveController` for why this has to live above any single tab's view.
-    @State private var activeDrive = ActiveDriveController()
+    private var activeDrive: ActiveDriveController { .shared }
     @State private var activityToken = 0
     /// Bumps only on launch/foreground — NOT on tab switches — so the heavy main-actor cloud sync
     /// doesn't run (and stutter the UI) every time the user taps a tab.
@@ -139,9 +157,6 @@ struct ContentView: View {
         .environment(\.tabActivityToken, activityToken)
         .preferredColorScheme(.dark)
         .task {
-            #if canImport(WatchConnectivity) && os(iOS)
-            PhoneWatchConnectivity.shared.activate()
-            #endif
             // Let the home settle, then warm MapKit in the background.
             try? await Task.sleep(for: .milliseconds(600))
             MapPrewarmer.warm()
@@ -200,7 +215,6 @@ struct ContentView: View {
         .task(id: PollKey(active: scenePhase == .active, token: activityToken)) { await pollSchedule() }
         // Shortcuts / Siri hand-off (see `IntentBridge`): drain on launch and on each new request.
         .task {
-            ActiveDriveController.current = activeDrive   // lets Siri answer "what's my ETA" in place
             IntentBridge.shared.onRequest = { handleIntentRequests() }
             handleIntentRequests()
             DriveShortcuts.updateAppShortcutParameters()   // teach Siri the current saved places
@@ -218,6 +232,7 @@ struct ContentView: View {
         .onChange(of: scenePhase) { old, new in
             if new == .active, old != .active {
                 activityToken += 1; syncToken += 1
+                activeDrive.startLiveActivity()
                 activeDrive.pushLiveUpdate(); broadcastToWatch()
             }
         }
@@ -243,7 +258,8 @@ struct ContentView: View {
             // *isn't* an intentional minimize should tear the drive down.
             set: { presented in
                 guard !presented, activeDrive.presentation != .minimized else { return }
-                activeDrive.clear()
+                // Never throw away a drive that's still recording, whatever dismissed the cover.
+                if activeDrive.tracker?.isTracking == true { activeDrive.minimize() } else { activeDrive.clear() }
             }
         )) {
             if let tracker = activeDrive.tracker {
@@ -255,50 +271,22 @@ struct ContentView: View {
                 // crashes instantly with "No Observable object of type ActiveDriveController found."
                 LiveTrackingView(tracker: tracker, scheduled: activeDrive.context.scheduled,
                                  asModal: activeDrive.context.asModal, goTo: activeDrive.context.goTo,
-                                 onFinish: { activeDrive.clear(); watchStart = nil; selection = .drive })
+                                 onFinish: { activeDrive.clear(); selection = .drive })
                     .environment(activeDrive)
             }
         }
         #if canImport(WatchConnectivity) && os(iOS)
-        .onReceive(NotificationCenter.default.publisher(for: .startDriveFromWatch)) { note in
-            // The watch tapped "Start" on a scheduled drive — open live tracking for it, but only
-            // if it still exists locally (a stale cached row must not present a blank cover), and
-            // only if nothing is already being tracked (mirrors `ActiveDriveController.start`'s own
-            // guard, but we need to check *before* calling it so we can show "drive not found"
-            // instead of silently restoring whatever's already active).
-            guard let id = note.userInfo?["id"] as? String else { return }
-            guard let drive = scheduled.first(where: { $0.id.uuidString == id }) else {
-                watchStart = WatchStartRequest(id: id)
-                return
-            }
-            selection = .drive
-            // The guard the doc comment above already promises, but never actually implemented:
-            // a drive already active (possibly for a different schedule) must not be silently
-            // swapped out — `start(scheduled:)` would just hand back the existing tracker and this
-            // tap would appear to do nothing. Surface the real in-progress drive instead.
-            if activeDrive.hasActiveDrive, activeDrive.context.scheduled?.id != drive.id {
-                activeDrive.restore()
-            } else {
-                activeDrive.start(scheduled: drive)
-            }
-        }
         .onReceive(NotificationCenter.default.publisher(for: .watchRequestedSync)) { _ in
             broadcastToWatch()
             activeDrive.broadcastLive(force: true)
         }
-        .onReceive(NotificationCenter.default.publisher(for: .endDriveFromWatch)) { _ in
-            activeDrive.handleEndFromWatch()
-        }
-        .onReceive(NotificationCenter.default.publisher(for: .arriveStopFromWatch)) { _ in
-            activeDrive.handleArriveFromWatch()
-        }
-        .onReceive(NotificationCenter.default.publisher(for: .startNextLegFromWatch)) { _ in
-            activeDrive.handleStartNextLegFromWatch()
-        }
         // "Drive not found": the watch asked to start a drive that no longer exists locally. Shown
         // as its own small cover rather than routing through `activeDrive` (there's no tracker to
         // show/minimize for a drive that was never found).
-        .fullScreenCover(item: $watchStart) { _ in watchStartMissing }
+        .fullScreenCover(isPresented: Binding(get: { activeDrive.missingWatchDriveID != nil },
+                                              set: { if !$0 { activeDrive.missingWatchDriveID = nil } })) {
+            watchStartMissing
+        }
         #endif
     }
 
@@ -383,15 +371,12 @@ struct ContentView: View {
             Text("Drive not found").font(.headline)
             Text("This scheduled drive is no longer available on your phone.")
                 .font(.subheadline).foregroundStyle(.secondary).multilineTextAlignment(.center)
-            Button("Close") { watchStart = nil }.buttonStyle(.borderedProminent)
+            Button("Close") { activeDrive.missingWatchDriveID = nil }.buttonStyle(.borderedProminent)
         }
         .padding()
     }
     #endif
 }
-
-/// Identifiable wrapper so a watch "start" request can drive a `.fullScreenCover(item:)`.
-struct WatchStartRequest: Identifiable { let id: String }
 
 
 /// Docks the minimized-drive bar in the tab bar's accessory slot. `isEnabled:` (which collapses the

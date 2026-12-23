@@ -77,6 +77,11 @@ final class LocationTracker: NSObject, CLLocationManagerDelegate {
     var divertedFromName: String?
     var divertLegIndex: Int = 0
 
+    /// The saved trip this drive continues ("Resume Tracking"). Replaced by the longer recording once
+    /// that is safely saved, untouched if it's discarded. Kept in the crash log too, so a resumed drive
+    /// recovered after a crash still replaces its original instead of duplicating it.
+    var resumedTripID: UUID?
+
     /// True while there is somewhere to navigate to — false for an open drive, and after a diversion
     /// to "no destination".
     var hasActiveTarget: Bool { destination != nil }
@@ -139,8 +144,7 @@ final class LocationTracker: NSObject, CLLocationManagerDelegate {
         guard let first = leg.first, let last = leg.last else { return nil }
         var meters = 0.0
         for i in 1..<leg.count {
-            let step = leg[i - 1].coordinate.distanceMeters(to: leg[i].coordinate)
-            if step < 500 { meters += step }
+            meters += TrackMath.step(from: leg[i - 1], to: leg[i]) ?? 0
         }
         return (meters / 1609.34, Int(last.t.timeIntervalSince(first.t)))
     }
@@ -192,13 +196,24 @@ final class LocationTracker: NSObject, CLLocationManagerDelegate {
         manager?.startUpdatingLocation()
     }
 
-    /// High precision + every fix while driving; coarse + throttled when idle.
-    private func applyPowerProfile(tracking: Bool) {
+    private enum PowerProfile { case idle, driving, parked }
+
+    private func applyPowerProfile(tracking: Bool) { applyPowerProfile(tracking ? .driving : .idle) }
+
+    /// High precision + every fix while driving; coarse + throttled when idle. Parked between legs is
+    /// coarse too, but stays alive in the background: dropping to `idle` there let iOS suspend the app
+    /// at every stop, so the Watch lost its live screen and its "Start Next Leg" never arrived.
+    private func applyPowerProfile(_ profile: PowerProfile) {
         guard let manager else { return }
-        if tracking {
+        let tracking = profile != .idle
+        switch profile {
+        case .driving:
             manager.desiredAccuracy = kCLLocationAccuracyBestForNavigation
             manager.distanceFilter = kCLDistanceFilterNone
-        } else {
+        case .parked:
+            manager.desiredAccuracy = kCLLocationAccuracyHundredMeters
+            manager.distanceFilter = kCLDistanceFilterNone
+        case .idle:
             manager.desiredAccuracy = kCLLocationAccuracyHundredMeters
             manager.distanceFilter = 50
         }
@@ -248,7 +263,7 @@ final class LocationTracker: NSObject, CLLocationManagerDelegate {
         guard finalDestination.isUsableCoordinate else { return }
         var targets = stops.filter(\.coordinate.isUsableCoordinate)
         targets.append(RouteStop(address: finalName ?? "Destination", coordinate: finalDestination))
-        heldEta = nil
+        clearTravelTime()
         legTargets = targets
         currentLegIndex = 0
         legArrivals = []
@@ -262,7 +277,7 @@ final class LocationTracker: NSObject, CLLocationManagerDelegate {
     /// but after everything already passed. With no route yet, the stop becomes the destination.
     func appendLiveStop(_ stop: RouteStop) {
         guard stop.coordinate.isUsableCoordinate else { return }
-        heldEta = nil
+        clearTravelTime()
         if currentLegIndex >= legTargets.count {
             // Open drive, or one diverted to "no destination": the new stop becomes the destination.
             legTargets.append(stop)
@@ -280,7 +295,7 @@ final class LocationTracker: NSObject, CLLocationManagerDelegate {
     /// schedule's arrival time no longer applies, so the drive stops being graded on-time/late.
     func divert(to stop: RouteStop?) {
         guard isTracking else { return }
-        heldEta = nil
+        clearTravelTime()
         if divertedFromName == nil {
             divertedFromName = finalDestinationName ?? destinationName ?? "Original destination"
         }
@@ -289,8 +304,6 @@ final class LocationTracker: NSObject, CLLocationManagerDelegate {
         if let stop, stop.coordinate.isUsableCoordinate { targets.append(stop) }
         legTargets = targets
         scheduledArrival = nil
-        appleMapsExpectedTravelTime = nil
-        appleMapsTravelTimeFetchDate = nil
         if let t = currentLegTarget {
             destination = t.coordinate
             destinationName = t.address
@@ -307,7 +320,7 @@ final class LocationTracker: NSObject, CLLocationManagerDelegate {
     /// final leg (use `stopTracking()` there to end the drive).
     func arriveAtCurrentStop() {
         guard isMultiLeg, !isOnFinalLeg else { return }
-        heldEta = nil
+        clearTravelTime()  // Apple's time was for the stop just reached
         legArrivals.append(Date())
         // Close off this leg's recorded points so the finished drive can be split into per-leg trips.
         legPointBoundaries.append(points.count)
@@ -315,7 +328,7 @@ final class LocationTracker: NSObject, CLLocationManagerDelegate {
         isPausedBetweenLegs = true
         isRecording = false
         currentSpeed = 0
-        applyPowerProfile(tracking: false)  // low-power idle while parked
+        applyPowerProfile(.parked)
         if let t = currentLegTarget { destination = t.coordinate; destinationName = t.address }
         persistLegState()
     }
@@ -323,7 +336,7 @@ final class LocationTracker: NSObject, CLLocationManagerDelegate {
     /// Resume recording toward the next leg's target after a pause at a stop.
     func startNextLeg() {
         guard isPausedBetweenLegs else { return }
-        heldEta = nil
+        clearTravelTime()
         isPausedBetweenLegs = false
         isRecording = true
         // Don't bridge the parked gap into distance/moving time or teleport the fuel estimate.
@@ -353,6 +366,7 @@ final class LocationTracker: NSObject, CLLocationManagerDelegate {
         legPointBoundaries = []
         divertedFromName = nil
         divertLegIndex = 0
+        resumedTripID = nil
 
         logger.begin(meta: currentMeta())
 
@@ -399,7 +413,8 @@ final class LocationTracker: NSObject, CLLocationManagerDelegate {
             isPaused: isPausedBetweenLegs,
             legPointBoundaries: legPointBoundaries,
             divertedFromName: divertedFromName,
-            divertLegIndex: divertLegIndex
+            divertLegIndex: divertLegIndex,
+            resumedTripID: resumedTripID
         )
     }
 
@@ -438,8 +453,9 @@ final class LocationTracker: NSObject, CLLocationManagerDelegate {
         for i in points.indices {
             maxSpeed = max(maxSpeed, points[i].speed)
             guard i > 0 else { continue }
-            let step = points[i - 1].coordinate.distanceMeters(to: points[i].coordinate)
-            if step < 500 {
+            // The parked gap between two legs belongs to neither of them.
+            if rec.meta.legPointBoundaries.contains(i) { continue }
+            if let step = TrackMath.step(from: points[i - 1], to: points[i]) {
                 totalDistance += step
                 let segMph = max(0, (points[i - 1].speed + points[i].speed) / 2)
                 accumulatedGallons += (step / 1609.34) / FuelModel.mpg(atMph: segMph, ratedMpg: ratedMpg ?? 25)
@@ -466,25 +482,46 @@ final class LocationTracker: NSObject, CLLocationManagerDelegate {
         legPointBoundaries = m.legPointBoundaries
         divertedFromName = m.divertedFromName
         divertLegIndex = m.divertLegIndex
+        resumedTripID = m.resumedTripID
         if let t = currentLegTarget { destination = t.coordinate } else { destination = nil }
         isTracking = true
         isPausedBetweenLegs = m.isPaused
         isRecording = !m.isPaused
+        // Continue from the last recorded fix, so ground covered during the interruption counts the
+        // same way live as it does when the trip is saved.
         lastLocation = nil
         lastMovingSample = nil
+        if !m.isPaused, let last = points.last {
+            lastLocation = CLLocation(coordinate: last.coordinate, altitude: last.altitude / 3.28084,
+                                      horizontalAccuracy: last.accuracy, verticalAccuracy: -1,
+                                      course: last.course, speed: last.speed / 2.23694, timestamp: last.t)
+            lastMovingSample = last.t
+        }
         if rewriteLog {
             logger.begin(meta: currentMeta())
             for p in points { logger.append(p) }
         } else {
             logger.reopen()
         }
-        applyPowerProfile(tracking: isRecording)
+        applyPowerProfile(isRecording ? .driving : .parked)
         manager?.startUpdatingLocation()
         startElapsedTimer()
     }
 
-    /// Discard a finished/recovered session's crash log (called once it's been saved).
+    /// Throw away the crash log of a drive the user discarded.
     func clearCrashLog() { logger.finish() }
+
+    /// Set the finished drive's log aside while the trip is being saved, with the choices made on the
+    /// summary sheet. Pass the token to `DriveLogger.finishPending` once the save has worked.
+    func stashCrashLog(category: TripCategory, paidBy: String, vehicleName: String?, notes: String?) -> String? {
+        var meta = currentMeta()
+        meta.category = category.rawValue
+        meta.paidBy = paidBy
+        meta.vehicleName = vehicleName
+        meta.notes = notes
+        logger.updateMeta(meta)
+        return logger.stash()
+    }
 
     /// Wipe the finished drive's data so the Track tab returns to a clean idle state instead of
     /// lingering on the last trip's stale track, stats, and destination after we route away.
@@ -517,10 +554,9 @@ final class LocationTracker: NSObject, CLLocationManagerDelegate {
         legPointBoundaries = []
         divertedFromName = nil
         divertLegIndex = 0
-        heldEta = nil
+        resumedTripID = nil
         finalDestinationName = nil
-        appleMapsExpectedTravelTime = nil
-        appleMapsTravelTimeFetchDate = nil
+        clearTravelTime()
     }
 
     // MARK: - Derived values
@@ -592,6 +628,28 @@ final class LocationTracker: NSObject, CLLocationManagerDelegate {
      /// When this travel time was fetched (used to subtract elapsed time for the ETA).
      var appleMapsTravelTimeFetchDate: Date?
 
+     /// The guide route just fetched a fresh traffic-aware time. Dropping the held estimate lets a
+     /// parked car pick it up instead of sticking on the rough first guess made before any route.
+     func setTravelTime(_ seconds: TimeInterval) {
+         appleMapsExpectedTravelTime = seconds
+         appleMapsTravelTimeFetchDate = Date()
+         heldEta = nil
+         refreshHeldEta()
+     }
+
+     /// The current target changed, so any travel time/ETA on hand is for the wrong place.
+     private func clearTravelTime() {
+         appleMapsExpectedTravelTime = nil
+         appleMapsTravelTimeFetchDate = nil
+         heldEta = nil
+     }
+
+     /// Planned minutes at the intermediate stops still ahead, in seconds.
+     private var remainingDwellSeconds: TimeInterval {
+         guard isMultiLeg, currentLegIndex < legTargets.count - 1 else { return 0 }
+         return legTargets[currentLegIndex..<(legTargets.count - 1)].reduce(0) { $0 + TimeInterval($1.dwellMinutes * 60) }
+     }
+
      private func eta(forMiles miles: Double?) -> Date? {
          guard let miles else { return nil }
          let now = Date()
@@ -639,15 +697,15 @@ final class LocationTracker: NSObject, CLLocationManagerDelegate {
          if isOnFinalLeg, let travelTime = appleMapsExpectedTravelTime, let fetchDate = appleMapsTravelTimeFetchDate {
              // Anchor on WHEN it was fetched (fetch time + Apple's travel time), not on `now`: the old
              // `now + travelTime` slid later by a full second every second between refetches.
-             // Trust it for up to 3 minutes; the guide route refetches every ~250 m of driving.
+             // Trust it for up to 3 minutes; the guide route refetches before that while the car moves.
              let age = now.timeIntervalSince(fetchDate)
              if age < 180 {
                  return fetchDate.addingTimeInterval(travelTime)
              }
          }
 
-         // Fallback to speed-based projection
-         return eta(forMiles: remaining)
+         // Fallback to speed-based projection, plus the time planned at each stop still ahead.
+         return eta(forMiles: remaining)?.addingTimeInterval(remainingDwellSeconds)
      }
 
      /// Arrival at the current leg's target (the next stop).
@@ -749,8 +807,8 @@ final class LocationTracker: NSObject, CLLocationManagerDelegate {
 
             if let last = lastLocation {
                 let step = location.distance(from: last)
-                // Reject teleport spikes from bad fixes.
-                if step < 500 {
+                // Reject teleport spikes from bad fixes, but keep real driving across a GPS gap.
+                if TrackMath.isPlausible(meters: step, seconds: location.timestamp.timeIntervalSince(last.timestamp)) {
                     totalDistance += step
                     // Accumulate the speed-aware fuel estimate incrementally (O(1) per fix)
                     // instead of re-integrating the whole track on every UI refresh.
@@ -814,6 +872,10 @@ final class DriveLogger {
         /// Mid-drive diversion bookkeeping (see `LocationTracker.divert(to:)`).
         var divertedFromName: String? = nil
         var divertLegIndex: Int = 0
+        /// See `LocationTracker.resumedTripID`.
+        var resumedTripID: UUID? = nil
+        /// Notes typed on the summary sheet, if the drive got that far.
+        var notes: String? = nil
     }
 
     struct Recovered {
@@ -832,17 +894,30 @@ final class DriveLogger {
     private var handle: FileHandle?
     private let encoder = JSONEncoder()
 
+    /// True while a logger in THIS process has the active log open (recording, or on the summary
+    /// sheet), so nothing else may replace it.
+    private static var isActiveOpen = false
+    /// Logs whose trip is being saved right now — not leftovers.
+    private static var saving: Set<String> = []
+
     func begin(meta: Meta) {
         let fm = FileManager.default
+        // Never erase an unsaved drive: if one is still on disk (a scheduled or Watch start doesn't
+        // stop to ask), set it aside. `recover()` offers it again once this drive is over.
+        if let size = try? fm.attributesOfItem(atPath: Self.pointsURL.path)[.size] as? Int, size > 0 {
+            Self.moveActiveToPending()
+        }
         try? fm.removeItem(at: Self.pointsURL)
         fm.createFile(atPath: Self.pointsURL.path, contents: nil)
-        if let data = try? encoder.encode(meta) { try? data.write(to: Self.metaURL) }
+        updateMeta(meta)
         handle = try? FileHandle(forWritingTo: Self.pointsURL)
+        Self.isActiveOpen = true
     }
 
     /// Rewrite just the metadata sidecar (leg progress etc.) without touching the point stream.
+    /// Atomic, so a kill mid-write can't leave half a file and make the drive unrecoverable.
     func updateMeta(_ meta: Meta) {
-        if let data = try? encoder.encode(meta) { try? data.write(to: Self.metaURL) }
+        if let data = try? encoder.encode(meta) { try? data.write(to: Self.metaURL, options: .atomic) }
     }
 
     /// Re-open the existing point stream for appending (used when resuming an interrupted drive)
@@ -853,6 +928,7 @@ final class DriveLogger {
             fm.createFile(atPath: Self.pointsURL.path, contents: nil)
         }
         handle = try? FileHandle(forWritingTo: Self.pointsURL)
+        Self.isActiveOpen = true
     }
 
     func append(_ point: RecordedPoint) {
@@ -863,23 +939,94 @@ final class DriveLogger {
     }
 
     func finish() {
-        try? handle?.close()
-        handle = nil
+        close()
         try? FileManager.default.removeItem(at: Self.pointsURL)
         try? FileManager.default.removeItem(at: Self.metaURL)
     }
 
-    static func recover() -> Recovered? {
+    private func close() {
+        try? handle?.close()
+        handle = nil
+        Self.isActiveOpen = false
+    }
+
+    // MARK: Set-aside logs
+    //
+    // Saving a drive takes a while (address lookups, map-matching, thousands of rows) and the app can be
+    // killed during it. The log used to be deleted first, losing the drive. Now it is renamed to
+    // `pending-drive-<id>` and only deleted once the trip is in the database; anything left over comes
+    // back as an "Unsaved drive".
+
+    private static let pendingPrefix = "pending-drive-"
+    private static func pendingPoints(_ token: String) -> URL { dir.appendingPathComponent("\(pendingPrefix)\(token).ndjson") }
+    private static func pendingMeta(_ token: String) -> URL { dir.appendingPathComponent("\(pendingPrefix)\(token).meta.json") }
+
+    @discardableResult
+    private static func moveActiveToPending() -> String? {
         let fm = FileManager.default
-        guard fm.fileExists(atPath: pointsURL.path),
-              let metaData = try? Data(contentsOf: metaURL),
-              let meta = try? JSONDecoder().decode(Meta.self, from: metaData),
-              let raw = try? String(contentsOf: pointsURL, encoding: .utf8) else { return nil }
+        let token = UUID().uuidString
+        guard (try? fm.moveItem(at: pointsURL, to: pendingPoints(token))) != nil else { return nil }
+        try? fm.moveItem(at: metaURL, to: pendingMeta(token))
+        return token
+    }
+
+    /// Close the active log and keep it on disk until `finishPending`.
+    func stash() -> String? {
+        close()
+        guard let token = Self.moveActiveToPending() else { return nil }
+        Self.saving.insert(token)
+        return token
+    }
+
+    /// The save finished: delete the set-aside log if it worked, else leave it to be recovered.
+    static func finishPending(_ token: String?, saved: Bool) {
+        guard let token else { return }
+        saving.remove(token)
+        guard saved else { return }
+        try? FileManager.default.removeItem(at: pendingPoints(token))
+        try? FileManager.default.removeItem(at: pendingMeta(token))
+    }
+
+    private static func pendingTokens() -> [String] {
+        let names = (try? FileManager.default.contentsOfDirectory(atPath: dir.path)) ?? []
+        return names.filter { $0.hasPrefix(pendingPrefix) && $0.hasSuffix(".ndjson") }
+            .map { String($0.dropFirst(pendingPrefix.count).dropLast(".ndjson".count)) }
+            .filter { !saving.contains($0) }
+            .sorted()
+    }
+
+    static func recover() -> Recovered? {
+        if let active = read(points: pointsURL, meta: metaURL) { return active }
+        guard !isActiveOpen else { return nil }
+        // Nothing usable in the active slot: bring back a drive that was set aside.
+        let fm = FileManager.default
+        for token in pendingTokens() {
+            guard read(points: pendingPoints(token), meta: pendingMeta(token)) != nil else {
+                // Under two fixes is not a drive. Only then is the file dropped, not on a failed read.
+                if fm.isReadableFile(atPath: pendingPoints(token).path) { finishPending(token, saved: true) }
+                continue
+            }
+            try? fm.removeItem(at: pointsURL)
+            try? fm.removeItem(at: metaURL)
+            guard (try? fm.moveItem(at: pendingPoints(token), to: pointsURL)) != nil else { continue }
+            try? fm.moveItem(at: pendingMeta(token), to: metaURL)
+            return read(points: pointsURL, meta: metaURL)
+        }
+        return nil
+    }
+
+    private static func read(points pointsFile: URL, meta metaFile: URL) -> Recovered? {
+        // Lossy decode: a kill mid-write can leave a torn last line, which must only cost that line.
+        guard let data = try? Data(contentsOf: pointsFile) else { return nil }
+        let raw = String(decoding: data, as: UTF8.self)
         let decoder = JSONDecoder()
         let points = raw.split(separator: "\n").compactMap {
             try? decoder.decode(RecordedPoint.self, from: Data($0.utf8))
         }
         guard points.count >= 2 else { return nil }
+        // The track is what matters; with an unreadable sidecar, recover it as a plain drive.
+        let meta = (try? Data(contentsOf: metaFile)).flatMap { try? decoder.decode(Meta.self, from: $0) }
+            ?? Meta(start: points[0].t, category: TripCategory.other.rawValue)
         return Recovered(meta: meta, points: points)
     }
 }
@@ -888,7 +1035,7 @@ extension DriveLogger.Meta {
     enum CodingKeys: String, CodingKey {
         case start, destinationName, scheduledArrival, scheduledDeparture, category, vehicleName,
              tripName, paidBy, finalDestinationName, legTargets, currentLegIndex, legArrivals,
-             isPaused, legPointBoundaries, divertedFromName, divertLegIndex
+             isPaused, legPointBoundaries, divertedFromName, divertLegIndex, resumedTripID, notes
     }
 
     /// Tolerant decode: synthesized `Decodable` throws `keyNotFound` for any missing key regardless
@@ -914,5 +1061,7 @@ extension DriveLogger.Meta {
         legPointBoundaries = try c.decodeIfPresent([Int].self, forKey: .legPointBoundaries) ?? []
         divertedFromName = try c.decodeIfPresent(String.self, forKey: .divertedFromName)
         divertLegIndex = try c.decodeIfPresent(Int.self, forKey: .divertLegIndex) ?? 0
+        resumedTripID = try c.decodeIfPresent(UUID.self, forKey: .resumedTripID)
+        notes = try c.decodeIfPresent(String.self, forKey: .notes)
     }
 }

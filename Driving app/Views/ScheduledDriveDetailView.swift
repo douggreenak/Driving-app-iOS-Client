@@ -63,9 +63,10 @@ struct ScheduledDriveDetailView: View {
     /// drive. Without filtering here too, routing through it either drops the WHOLE route (one bad
     /// leg fails `multiLegRoute` for all of them) or, via the `routeCoords.isEmpty` fallback below,
     /// zooms the map out to span the Gulf of Guinea with a stop pin in the ocean.
+    private var usableStops: [RouteStop] { drive.stops.filter(\.coordinate.isUsableCoordinate) }
     private var usableRouteCoordinates: [CLLocationCoordinate2D] {
         guard drive.startCoordinate.isUsableCoordinate, drive.endCoordinate.isUsableCoordinate else { return [] }
-        return [drive.startCoordinate] + drive.stops.map(\.coordinate).filter(\.isUsableCoordinate) + [drive.endCoordinate]
+        return [drive.startCoordinate] + usableStops.map(\.coordinate) + [drive.endCoordinate]
     }
     private var status: TripStatus {
         .occurrence(departure: departure, scheduledArrival: arrival, travelSeconds: drive.estimatedTravelTime,
@@ -476,14 +477,17 @@ struct ScheduledDriveDetailView: View {
         // course to Null Island.
         if waypoints.count >= 2, let result = await RouteMatcher.multiLegRoute(
             through: waypoints, departure: departure,
-            dwellSeconds: drive.stops.map { $0.dwellMinutes * 60 }) {
+            dwellSeconds: usableStops.map { $0.dwellMinutes * 60 }) {
             routeCoords = result.coordinates
             // Refresh the stored predicted travel time from the live optimal multi-leg route — but
             // only write (and only when it actually differs) so an ordinary re-visit that fetches
             // the exact same route doesn't dirty the drive and trigger a full `ScheduledDriveStore`
             // push/reconcile cycle for a no-op change.
-            if abs(result.seconds - drive.estimatedTravelTime) > 60 {
-                drive.estimatedTravelTime = result.seconds
+            // `estimatedTravelTime` includes the time planned at stops (as the edit form saves it);
+            // `result.seconds` is driving only.
+            let total = result.seconds + usableStops.reduce(0) { $0 + $1.dwellMinutes * 60 }
+            if abs(total - drive.estimatedTravelTime) > 60 {
+                drive.estimatedTravelTime = total
                 try? context.save()
             }
         }

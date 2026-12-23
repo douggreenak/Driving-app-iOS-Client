@@ -1,5 +1,6 @@
 import Foundation
 import Observation
+import SwiftData
 #if canImport(ActivityKit) && !os(macOS)
 import ActivityKit
 #endif
@@ -24,9 +25,21 @@ import ActivityKit
 @Observable
 @MainActor
 final class ActiveDriveController {
-    /// The app's live controller, for App Intents that answer in place (e.g. "What's my ETA").
-    /// `ContentView` sets this on launch.
-    @ObservationIgnored static weak var current: ActiveDriveController?
+    /// The app's one live controller. Not owned by a view: a Watch action can launch the app in the
+    /// background, where no view exists to receive it.
+    static let shared: ActiveDriveController = {
+        let c = ActiveDriveController()
+        c.modelContext = AppStore.container.mainContext
+        return c
+    }()
+    /// For App Intents that answer in place (e.g. "What's my ETA").
+    static var current: ActiveDriveController? { shared }
+
+    /// For vehicle lookups and schedule updates. Nil in screenshot fixtures.
+    @ObservationIgnored var modelContext: ModelContext?
+
+    /// The Watch asked to start a drive that no longer exists here; `ContentView` says so.
+    var missingWatchDriveID: String?
     enum Presentation: Equatable { case none, full, minimized }
 
     /// Everything needed to reconstruct `LiveTrackingView` identically whether this is the first
@@ -35,9 +48,6 @@ final class ActiveDriveController {
         var scheduled: ScheduledDrive?
         var goTo: QuickTrip?
         var asModal: Bool
-        /// The saved trip this drive continues (see `resume(fromTrip:)`): replaced by the longer
-        /// recording when the drive is saved, untouched if it's discarded.
-        var resumedTrip: DriveTrip? = nil
     }
 
     /// A "drive to this saved place" request from a Shortcut / Siri, picked up by the Drive tab (which
@@ -55,6 +65,16 @@ final class ActiveDriveController {
     var isMinimized: Bool { presentation == .minimized }
     var hasActiveDrive: Bool { tracker != nil }
 
+    /// The schedule being driven, unless it has been deleted since — touching a deleted SwiftData row
+    /// crashes.
+    var liveSchedule: ScheduledDrive? {
+        guard let s = context.scheduled, !s.isDeleted, s.modelContext != nil else { return nil }
+        return s
+    }
+
+    /// True while this saved trip is being continued, so it must not be deleted.
+    func isResuming(_ trip: DriveTrip) -> Bool { tracker != nil && tracker?.resumedTripID == trip.id }
+
     /// Begin a new drive. If one is already active, this just brings it back to full-screen instead
     /// of starting a second one — guards against a stray extra "Start a Drive" tap while a drive is
     /// minimized spinning up a second `CLLocationManager` and a second writer to the crash-safe log.
@@ -69,7 +89,58 @@ final class ActiveDriveController {
         tracker = t
         context = Context(scheduled: scheduled, goTo: goTo, asModal: asModal)
         presentation = .full
+        // Recording starts here, not when `LiveTrackingView` appears: started from the Watch with the
+        // phone locked, that view may not be drawn until the phone is next unlocked.
+        if let goTo { begin(goTo, on: t) } else if let scheduled { begin(scheduled, on: t) }
         return t
+    }
+
+    /// "Go to" a saved place: graded on-time like a scheduled drive, without touching the schedule.
+    private func begin(_ goTo: QuickTrip, on t: LocationTracker) {
+        t.setRoute(stops: [], finalDestination: goTo.coordinate, finalName: goTo.name)
+        t.tripName = "To \(goTo.name)"
+        // Anchor departure/arrival at the actual start instant so the ETA-fetch latency doesn't skew
+        // the recorded delay; arrival = start + predicted travel (nil ETA → ungraded).
+        let start = Date()
+        t.scheduledDeparture = start
+        t.scheduledArrival = goTo.travelSeconds.map { start.addingTimeInterval(TimeInterval($0)) }
+        t.plannedCategory = goTo.category
+        t.plannedPaidBy = goTo.paidBy
+        beginRecording(t, vehicleName: goTo.vehicleName)
+    }
+
+    /// A scheduled drive, pre-loaded with its stops, destination and the timing of the occurrence.
+    private func begin(_ scheduled: ScheduledDrive, on t: LocationTracker) {
+        t.setRoute(stops: scheduled.stops, finalDestination: scheduled.endCoordinate,
+                   finalName: scheduled.endAddress)
+        t.tripName = scheduled.title
+        let departure = scheduled.launchDeparture()
+        t.scheduledDeparture = departure
+        t.scheduledArrival = departure.addingTimeInterval(scheduled.arrivalBudget)
+        t.plannedCategory = scheduled.category
+        t.plannedPaidBy = scheduled.paidByRaw
+        // Mark this occurrence as departed for the departures board.
+        scheduled.lastStartedAt = .now
+        try? scheduled.modelContext?.save()
+        beginRecording(t, vehicleName: scheduled.vehicleName)
+    }
+
+    /// `vehicleName` nil = none was asked for, so default to the first car. A name that matches nothing
+    /// (the car was renamed or removed) stays unresolved rather than guessing a different car.
+    private func beginRecording(_ t: LocationTracker, vehicleName: String?) {
+        let vehicles = (try? modelContext?.fetch(FetchDescriptor<Vehicle>())) ?? []
+        let vehicle = vehicleName.map { n in vehicles.first { $0.name == n } } ?? vehicles.first
+        t.plannedVehicleName = vehicle?.name
+        t.ratedMpg = vehicle?.avgMpg
+        t.startTracking()
+        recordingBegan(t)
+    }
+
+    /// Everything that goes with a tracker that just started (or resumed) recording.
+    func recordingBegan(_ t: LocationTracker) {
+        guide.clear(); guide.invalidate(); guide.refresh(tracker: t)
+        startLiveActivity()
+        broadcastLive()
     }
 
     /// Present a recovered (crash/force-quit) session full-screen, exactly like a fresh ad-hoc drive.
@@ -87,7 +158,7 @@ final class ActiveDriveController {
     /// Pick a saved trip back up — the undo for an accidental "End Drive": the tracker is rebuilt
     /// from the trip's recorded track exactly like a crash recovery, keeps recording from here, and
     /// when the drive is saved the longer recording replaces the original trip (`LiveTrackingView`
-    /// handles that via `Context.resumedTrip`). Returns false when a drive is already active or the
+    /// handles that via `LocationTracker.resumedTripID`). Returns false when a drive is already active or the
     /// trip has no usable track.
     @discardableResult
     func resume(fromTrip trip: DriveTrip, ratedMpg: Double?) -> Bool {
@@ -102,17 +173,16 @@ final class ActiveDriveController {
         let meta = DriveLogger.Meta(
             start: trip.date, destinationName: nil, scheduledArrival: trip.scheduledArrival,
             scheduledDeparture: trip.scheduledDeparture, category: trip.categoryRaw,
-            vehicleName: trip.vehicleName, tripName: trip.name, paidBy: trip.paidByRaw)
+            vehicleName: trip.vehicleName, tripName: trip.name, paidBy: trip.paidByRaw,
+            resumedTripID: trip.id)
         let t = LocationTracker()
         t.ratedMpg = ratedMpg
         wireLiveUpdates(t)
         t.resume(from: DriveLogger.Recovered(meta: meta, points: pts), rewriteLog: true)
         tracker = t
-        context = Context(scheduled: nil, goTo: nil, asModal: true, resumedTrip: trip)
+        context = Context(scheduled: nil, goTo: nil, asModal: true)
         presentation = .full
-        guide.clear(); guide.invalidate(); guide.refresh(tracker: t)
-        startLiveActivity()
-        broadcastLive()
+        recordingBegan(t)
         return true
     }
 
@@ -198,7 +268,9 @@ final class ActiveDriveController {
 
     func startLiveActivity() {
         #if canImport(ActivityKit) && !os(macOS)
-        guard let tracker, let state = liveActivityState() else { return }
+        // Also called whenever the app comes forward: iOS refuses to start one from the background, so a
+        // drive begun on the Watch gets its Live Activity then. No-op if it's already running.
+        guard let tracker, tracker.isTracking, let state = liveActivityState() else { return }
         LiveActivityController.start(title: tracker.tripName ?? "Drive",
                                      scheduledArrival: tracker.scheduledArrival, state: state)
         #endif
@@ -210,7 +282,7 @@ final class ActiveDriveController {
     func pushLiveUpdate() {
         if let tracker {
             guide.refresh(tracker: tracker)
-            guide.updateNextTurn(from: tracker.currentLocation)
+            guide.updateNextTurn(from: tracker.currentLocation, fix: tracker.fixCount)
         }
         #if canImport(ActivityKit) && !os(macOS)
         if let tracker, tracker.isTracking, let state = liveActivityState() {
@@ -305,14 +377,38 @@ final class ActiveDriveController {
     /// The watch asked to end the in-progress drive. Stops the tracker and brings the full view back
     /// (rather than trying to show the Save/Discard summary from here) — ending a drive always needs
     /// that summary's context (vehicle, category, notes), which only the full `LiveTrackingView` has.
-    /// `LiveTrackingView.setup()` detects "tracking just stopped, summary not shown yet" on appear and
-    /// presents it immediately.
-    func handleEndFromWatch() {
+    /// `LiveTrackingView` sees the tracker stop (or, if it was minimized, finds it stopped on appear)
+    /// and presents the summary.
+    ///
+    /// The Watch queues "End" when it can't reach the phone, so it can arrive much later. `driveStart`
+    /// (which drive was on the Watch) and `sentAt` keep it from ending a different, newer drive. Both are
+    /// nil for Siri and for an older Watch app.
+    func handleEndFromWatch(driveStart: Date? = nil, sentAt: Date? = nil) {
         guard let tracker, tracker.isTracking else { return }
+        if let start = tracker.startTime {
+            if let driveStart, abs(driveStart.timeIntervalSince(start)) > 2 { return }
+            // A resumed or recovered drive keeps its old start, so only a tap from before it is stale.
+            if driveStart == nil, let sentAt, sentAt < start { return }
+        }
         tracker.stopTracking()
         endLiveActivityWithFinalState()
         endLiveBroadcast()
         presentation = .full
+    }
+
+    /// A queued "Start" older than this is ignored: hours later it would record a drive nobody is on.
+    private static let watchStartLifetime: TimeInterval = 3 * 60
+
+    /// The Watch tapped "Start" on a scheduled drive.
+    func handleStartFromWatch(id: String, sentAt: Date?) {
+        if let sentAt, Date().timeIntervalSince(sentAt) > Self.watchStartLifetime { return }
+        let drives = (try? modelContext?.fetch(FetchDescriptor<ScheduledDrive>())) ?? []
+        guard let drive = drives.first(where: { $0.id.uuidString == id }) else {
+            missingWatchDriveID = id
+            return
+        }
+        // A drive already in progress must not be swapped out; bring it forward instead.
+        if hasActiveDrive { restore() } else { start(scheduled: drive) }
     }
 
     func handleArriveFromWatch() {

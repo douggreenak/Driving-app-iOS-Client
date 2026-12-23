@@ -36,6 +36,9 @@ struct TripDetailView: View {
     /// Heavy track-derived values (polyline decode, fuel model, chart, region) computed once
     /// per trip instead of on every re-render (e.g. when the favorite star is toggled).
     @State private var derived: TripDerived?
+    /// The track is being downloaded; its points arrive in batches, and recomputing everything for each
+    /// batch made opening a restored trip crawl.
+    @State private var restoringTrack = false
 
     /// `.task(id:)`'s key for recomputing `derived`. `trip.persistentModelID` alone is immutable for
     /// a model's whole lifetime, so keying on just that made this run exactly ONCE per view instance
@@ -46,7 +49,7 @@ struct TripDetailView: View {
     /// right above them — until this page was closed and reopened. Keying on the actual inputs
     /// `TripDerived.init` reads makes it recompute whenever any of them genuinely changes.
     private var derivedKey: String {
-        "\(trip.persistentModelID)-\(trip.points.count)-\(trip.vehicleMpg ?? -1)-\(trip.estimatedGallons)-\(trip.legTotal)-\(trip.matchedFraction)"
+        "\(trip.persistentModelID)-\(restoringTrack ? 0 : trip.points.count)-\(trip.vehicleMpg ?? -1)-\(trip.estimatedGallons)-\(trip.legTotal)-\(trip.matchedFraction)"
     }
 
     var body: some View {
@@ -80,7 +83,11 @@ struct TripDetailView: View {
         } message: { Text(resumeBlocked ?? "") }
         // A trip restored from the cloud arrives without its GPS track; fetch it the first time it's
         // opened (the derived stats/map above refresh themselves when the points land).
-        .task { await CloudSync.restorePoints(for: trip) }
+        .task {
+            restoringTrack = trip.points.isEmpty && trip.remoteID != nil
+            await CloudSync.restorePoints(for: trip)
+            restoringTrack = false
+        }
         .fullScreenCover(isPresented: $showPlayback) {
             NavigationStack { RoutePlaybackView(trip: trip) }
         }
@@ -380,6 +387,8 @@ struct TripDetailView: View {
     /// cascade rules also delete its track points and fuel entries — and return to the list.
     private func deleteTrip() {
         Haptics.warning()
+        // Being continued by the drive in progress, which replaces it when saved.
+        if activeDrive.isResuming(trip) { activeDrive.restore(); return }
         let jid = trip.journeyID
         let remoteID = trip.remoteID
         let doomed = trip
@@ -389,7 +398,9 @@ struct TripDetailView: View {
         // re-render dereferencing an invalidated SwiftData model during the pop animation.
         dismiss()
         Task { @MainActor in
-            if let remoteID { await CloudSync.deleteRemoteTrip(remoteID) }
+            // Not after waiting for the server: with no signal the trip stayed in the list for a minute.
+            // The cloud delete is remembered and retried.
+            if let remoteID { Task { await CloudSync.deleteRemoteTrip(remoteID) } }
             ctx.delete(doomed)
             try? ctx.save()
             // Keep the rest of the journey consistent (renumber, or demote a lone survivor).
@@ -421,7 +432,7 @@ struct TripDetailView: View {
 
     private func mapHeader(_ d: TripDerived) -> some View {
         ZStack(alignment: .bottom) {
-            TripRouteMap(coordinates: d.displayCoords, deviations: d.deviationCoords,
+            TripRouteMap(coordinates: d.displayCoords, deviations: d.deviations,
                          region: d.region, start: trip.startCoordinate, end: trip.endCoordinate,
                          startColor: startTint, endColor: endTint, stops: trip.stops)
                 .frame(height: 280)
@@ -773,7 +784,8 @@ struct TripDerived {
     struct ChartPoint: Identifiable { let id: Int; let min: Double; let mph: Double }
 
     let displayCoords: [CLLocationCoordinate2D]
-    let deviationCoords: [CLLocationCoordinate2D]
+    /// Off-road stretches, each a line of its own.
+    let deviations: [[CLLocationCoordinate2D]]
     let region: MKCoordinateRegion
     let bands: [FuelModel.Band]
     let maxBandGallons: Double
@@ -808,12 +820,23 @@ struct TripDerived {
         // `MapCircle` (`TripRouteMap`, ~1 per second of recording), burying the route under a solid
         // orange blob instead of showing nothing. `matchCard` right below already gates on
         // `trip.usedRouteMatching`; this overlay just never got the same gate.
-        deviationCoords = trip.usedRouteMatching ? pts.filter { !$0.onRoad }.map(\.coordinate) : []
+        //
+        // Drawn as lines: one circle per fix was hundreds of map overlays for a long stretch off-road.
+        var runs: [[CLLocationCoordinate2D]] = []
+        if trip.usedRouteMatching {
+            var run: [CLLocationCoordinate2D] = []
+            for p in pts {
+                if !p.onRoad { run.append(p.coordinate) } else if !run.isEmpty { runs.append(run); run = [] }
+            }
+            if !run.isEmpty { runs.append(run) }
+        }
+        deviations = runs
         region = .enclosing(coords.isEmpty ? [trip.startCoordinate, trip.endCoordinate] : coords)
 
         let start = pts.first?.t ?? trip.date
-        chart = pts.enumerated().map {
-            ChartPoint(id: $0.offset, min: $0.element.t.timeIntervalSince(start) / 60, mph: $0.element.speed)
+        // More samples than the chart has pixels only makes it slow to draw and scroll past.
+        chart = Downsample.indices(count: pts.count, limit: 400) { pts[$0].speed }.map {
+            ChartPoint(id: $0, min: pts[$0].t.timeIntervalSince(start) / 60, mph: pts[$0].speed)
         }
     }
 }
@@ -918,7 +941,7 @@ struct EditTripScheduleView: View {
 /// Static map of a recorded trip from pre-computed coordinates (no per-render decoding).
 struct TripRouteMap: View {
     let coordinates: [CLLocationCoordinate2D]
-    let deviations: [CLLocationCoordinate2D]
+    let deviations: [[CLLocationCoordinate2D]]
     let region: MKCoordinateRegion
     let start: CLLocationCoordinate2D
     let end: CLLocationCoordinate2D
@@ -934,8 +957,12 @@ struct TripRouteMap: View {
             }
             // Mark recorded deviations (points kept off the matched road) in orange.
             ForEach(deviations.indices, id: \.self) { i in
-                MapCircle(center: deviations[i], radius: 18)
-                    .foregroundStyle(.orange.opacity(0.7))
+                if deviations[i].count >= 2 {
+                    MapPolyline(coordinates: deviations[i])
+                        .stroke(.orange, style: StrokeStyle(lineWidth: 5, lineCap: .round, lineJoin: .round))
+                } else {
+                    MapCircle(center: deviations[i][0], radius: 18).foregroundStyle(.orange.opacity(0.7))
+                }
             }
             Annotation("Start", coordinate: start) { pin(startColor) }
             ForEach(Array(stops.enumerated()), id: \.element.id) { i, stop in

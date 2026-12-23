@@ -38,6 +38,13 @@ struct RoutePlaybackView: View {
     }
 
     private let points: [TrackPoint]
+    private let coords: [CLLocationCoordinate2D]
+    /// The whole route, built once: MapKit keeps an overlay it is handed again unchanged.
+    private let routeLine: MKPolyline
+    /// The part already driven, up to `drivenIndex`. Rebuilt a couple of times a second; the short stretch
+    /// from there to the marker is drawn separately, so a frame costs a few points instead of the whole trip.
+    @State private var drivenLine = MKPolyline()
+    @State private var drivenIndex = 0
     private let cumulativeMiles: [Double]
     private let headings: [Double]
     private let samples: [SpeedSample]
@@ -46,29 +53,34 @@ struct RoutePlaybackView: View {
     private static let fps = 30.0
     private let timer = Timer.publish(every: 1.0 / fps, on: .main, in: .common).autoconnect()
 
-    struct SpeedSample: Identifiable { let id: Int; let t: Double; let mph: Double; let alt: Double }
+    struct SpeedSample: Identifiable, Equatable { let id: Int; let t: Double; let mph: Double; let alt: Double }
 
     init(trip: DriveTrip) {
         self.trip = trip
         let pts = trip.orderedPoints
         self.points = pts
+        let coords = pts.map(\.coordinate)
+        self.coords = coords
+        self.routeLine = MKPolyline(coordinates: coords, count: coords.count)
 
         var cum: [Double] = pts.isEmpty ? [] : [0]
         for i in 1..<max(pts.count, 1) where i < pts.count {
-            cum.append((cum.last ?? 0) + pts[i - 1].coordinate.distanceMeters(to: pts[i].coordinate) / 1609.34)
+            cum.append((cum.last ?? 0) + coords[i - 1].distanceMeters(to: coords[i]) / 1609.34)
         }
         self.cumulativeMiles = cum
 
         var hs = [Double](repeating: 0, count: pts.count)
         for i in pts.indices {
-            let a = pts[max(0, i - 1)].coordinate
-            let b = pts[min(pts.count - 1, i + (i == 0 ? 1 : 0))].coordinate
+            let a = coords[max(0, i - 1)]
+            let b = coords[min(pts.count - 1, i + (i == 0 ? 1 : 0))]
             hs[i] = RoutePlaybackView.bearing(from: a, to: b)
         }
         self.headings = hs
 
         let start = pts.first?.t ?? trip.date
-        self.samples = pts.enumerated().map { SpeedSample(id: $0.offset, t: $0.element.t.timeIntervalSince(start), mph: $0.element.speed, alt: $0.element.altitude) }
+        self.samples = Downsample.indices(count: pts.count, limit: 300) { pts[$0].speed }.map {
+            SpeedSample(id: $0, t: pts[$0].t.timeIntervalSince(start), mph: pts[$0].speed, alt: pts[$0].altitude)
+        }
         self.totalSeconds = pts.last.map { $0.t.timeIntervalSince(start) } ?? 0
 
         let center = pts.first?.coordinate ?? trip.startCoordinate
@@ -84,8 +96,8 @@ struct RoutePlaybackView: View {
     /// Marker position interpolated between adjacent recorded points so motion is continuous.
     private var markerCoordinate: CLLocationCoordinate2D? {
         guard points.indices.contains(i) else { return nil }
-        guard i + 1 < points.count else { return points[i].coordinate }
-        let a = points[i].coordinate, b = points[i + 1].coordinate
+        guard i + 1 < points.count else { return coords[i] }
+        let a = coords[i], b = coords[i + 1]
         let f = frac
         return CLLocationCoordinate2D(latitude: a.latitude + (b.latitude - a.latitude) * f,
                                       longitude: a.longitude + (b.longitude - a.longitude) * f)
@@ -129,7 +141,16 @@ struct RoutePlaybackView: View {
                 ToolbarItem(placement: .cancellationAction) { Button("Done") { dismiss() } }
             }
             .onReceive(timer) { _ in tick() }
-            .onChange(of: index) { _, _ in if follow { recenter() } }
+            #if DEBUG
+            // Screenshot runs can't tap: start playing with the panel open.
+            .onAppear {
+                if ProcessInfo.processInfo.environment["UITEST_PLAY"] == "1" { playing = true; selectedDetent = expandedDetent }
+            }
+            #endif
+            .onChange(of: index) { _, _ in
+                updateDrivenLine()
+                if follow { recenter() }
+            }
             // Pause playback when the device locks or the app is backgrounded, so the marker
             // doesn't silently run to the end while the screen is off.
             .onChange(of: scenePhase) { _, phase in if phase != .active { playing = false } }
@@ -151,11 +172,16 @@ struct RoutePlaybackView: View {
     private var map: some View {
         Map(position: $cameraPosition) {
             if points.count >= 2 {
-                let head = markerCoordinate ?? points[i].coordinate
-                MapPolyline(coordinates: Array(points.prefix(i + 1)).map(\.coordinate) + [head])
-                    .stroke(.blue, style: StrokeStyle(lineWidth: 6, lineCap: .round, lineJoin: .round))
-                MapPolyline(coordinates: [head] + Array(points.suffix(from: min(i + 1, points.count - 1))).map(\.coordinate))
+                MapPolyline(routeLine)
                     .stroke(.blue.opacity(0.22), style: StrokeStyle(lineWidth: 6, lineCap: .round))
+                if drivenLine.pointCount >= 2 {
+                    MapPolyline(drivenLine)
+                        .stroke(.blue, style: StrokeStyle(lineWidth: 6, lineCap: .round, lineJoin: .round))
+                }
+                if drivenIndex <= i {
+                    MapPolyline(coordinates: Array(coords[drivenIndex...i]) + [markerCoordinate ?? coords[i]])
+                        .stroke(.blue, style: StrokeStyle(lineWidth: 6, lineCap: .round, lineJoin: .round))
+                }
             }
             if let c = markerCoordinate {
                 Annotation("", coordinate: c) { marker }
@@ -195,7 +221,7 @@ struct RoutePlaybackView: View {
         Button {
             follow.toggle()
             if follow { recenter() }
-            else { cameraPosition = .region(.enclosing(points.map(\.coordinate))) }
+            else { cameraPosition = .region(.enclosing(coords)) }
         } label: {
             Image(systemName: follow ? "location.fill" : "location")
                 .font(.title3)
@@ -299,24 +325,18 @@ struct RoutePlaybackView: View {
     }
 
     private var speedStrip: some View {
-        Chart {
-            ForEach(samples) { s in
-                AreaMark(x: .value("t", s.t), y: .value(graphMetric.label, graphMetric.value(s)))
-                    .foregroundStyle(.linearGradient(colors: [graphMetric.color.opacity(0.45), graphMetric.color.opacity(0.03)],
-                                                     startPoint: .top, endPoint: .bottom))
-                LineMark(x: .value("t", s.t), y: .value(graphMetric.label, graphMetric.value(s)))
-                    .foregroundStyle(graphMetric.color)
-                    .interpolationMethod(.monotone)
+        PlaybackChart(samples: samples, metric: graphMetric, totalSeconds: totalSeconds)
+            .equatable()   // the chart itself never changes while playing; only the line over it moves
+            .overlay {
+                GeometryReader { geo in
+                    if let c = current, let start = points.first?.t, totalSeconds > 0 {
+                        Rectangle().fill(.blue).frame(width: 2)
+                            .position(x: geo.size.width * c.t.timeIntervalSince(start) / totalSeconds,
+                                      y: geo.size.height / 2)
+                    }
+                }
             }
-            if let c = current, let start = points.first?.t {
-                RuleMark(x: .value("now", c.t.timeIntervalSince(start)))
-                    .foregroundStyle(.blue)
-                    .lineStyle(StrokeStyle(lineWidth: 2))
-            }
-        }
-        .chartXAxis(.hidden)
-        .chartYAxis(.hidden)
-        .frame(height: 46)
+            .frame(height: 46)
     }
 
     private var subTelemetry: some View {
@@ -365,6 +385,13 @@ struct RoutePlaybackView: View {
         }
     }
 
+    private func updateDrivenLine() {
+        // About twice a second of playback at any speed, and at once when scrubbing backwards.
+        guard i < drivenIndex || i - drivenIndex >= max(20, Int(rate) / 2) else { return }
+        drivenIndex = i
+        drivenLine = MKPolyline(coordinates: coords, count: i + 1)
+    }
+
     private func recenter() {
         guard let c = markerCoordinate else { return }
         cameraPosition = .camera(MapCamera(centerCoordinate: c, distance: 2200, heading: 0, pitch: 0))
@@ -396,6 +423,29 @@ struct RoutePlaybackView: View {
         let x = cos(lat1) * sin(lat2) - sin(lat1) * cos(lat2) * cos(dLon)
         let deg = atan2(y, x) * 180 / .pi
         return (deg + 360).truncatingRemainder(dividingBy: 360)
+    }
+}
+
+private struct PlaybackChart: View, Equatable {
+    let samples: [RoutePlaybackView.SpeedSample]
+    let metric: RoutePlaybackView.GraphMetric
+    let totalSeconds: Double
+
+    var body: some View {
+        Chart {
+            ForEach(samples) { s in
+                AreaMark(x: .value("t", s.t), y: .value(metric.label, metric.value(s)))
+                    .foregroundStyle(.linearGradient(colors: [metric.color.opacity(0.45), metric.color.opacity(0.03)],
+                                                     startPoint: .top, endPoint: .bottom))
+                LineMark(x: .value("t", s.t), y: .value(metric.label, metric.value(s)))
+                    .foregroundStyle(metric.color)
+                    .interpolationMethod(.monotone)
+            }
+        }
+        // Edge to edge, so the "now" line drawn over it lines up.
+        .chartXScale(domain: 0...max(totalSeconds, 1))
+        .chartXAxis(.hidden)
+        .chartYAxis(.hidden)
     }
 }
 

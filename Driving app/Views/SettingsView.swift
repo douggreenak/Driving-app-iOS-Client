@@ -552,7 +552,13 @@ struct SettingsView: View {
                                                      set: { if !$0 { pendingVehicleDelete = nil } }),
                                 titleVisibility: .visible) {
                 Button("Delete Vehicle", role: .destructive) {
-                    if let v = pendingVehicleDelete { Haptics.warning(); modelContext.delete(v) }
+                    if let v = pendingVehicleDelete {
+                        Haptics.warning()
+                        CloudSync.vehicleDeleted(v.name)
+                        modelContext.delete(v)
+                        try? modelContext.save()
+                        CloudSync.pushCarsAndPlaces(modelContext)
+                    }
                     pendingVehicleDelete = nil
                 }
             } message: {
@@ -563,7 +569,13 @@ struct SettingsView: View {
                                                      set: { if !$0 { pendingPlaceDelete = nil } }),
                                 titleVisibility: .visible) {
                 Button("Delete Place", role: .destructive) {
-                    if let p = pendingPlaceDelete { Haptics.warning(); modelContext.delete(p) }
+                    if let p = pendingPlaceDelete {
+                        Haptics.warning()
+                        CloudSync.placeDeleted(p.label)
+                        modelContext.delete(p)
+                        try? modelContext.save()
+                        CloudSync.pushCarsAndPlaces(modelContext)
+                    }
                     pendingPlaceDelete = nil
                 }
             }
@@ -787,7 +799,7 @@ struct EditVehicleView: View {
         // estimate to whatever `%.0f`-truncated string this screen happened to be showing.
         if oldName != vehicle.name || oldMpg != vehicle.avgMpg {
             TripStore.updateTripsForVehicle(oldName: oldName, newName: vehicle.name,
-                                            newMpg: vehicle.avgMpg, context: context)
+                                            newMpg: oldMpg != vehicle.avgMpg ? vehicle.avgMpg : nil, context: context)
         }
         // The vehicle name is the join key `ScheduledDrive.vehicleName` also stores (there's no
         // stable id link) — renaming here without repointing those left every schedule that used to
@@ -798,7 +810,12 @@ struct EditVehicleView: View {
             for drive in scheduledDrives where drive.vehicleName == oldName {
                 drive.vehicleName = vehicle.name
             }
+            if let tracker = ActiveDriveController.shared.tracker, tracker.plannedVehicleName == oldName {
+                tracker.plannedVehicleName = vehicle.name
+            }
             try? context.save()
+            CloudSync.vehicleRenamed(from: oldName, to: vehicle.name)
+            CloudSync.pushCarsAndPlaces(context)
         }
         dismiss()
     }

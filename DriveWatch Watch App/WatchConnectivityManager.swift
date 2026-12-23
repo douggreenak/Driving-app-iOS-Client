@@ -134,6 +134,9 @@ final class WatchConnectivityManager: NSObject, WCSessionDelegate {
     /// terminator) and the watch goes back to Up Next instead of showing dead controls forever.
     static let deadAfter: TimeInterval = 3 * 60
 
+    /// Parked at a stop, the phone runs at low power and frames can be far apart; the drive isn't over.
+    static let parkedDeadAfter: TimeInterval = 4 * 3600
+
     private var staleTimer: Timer?
 
     func activate() {
@@ -156,15 +159,24 @@ final class WatchConnectivityManager: NSObject, WCSessionDelegate {
     }
 
     private func expireIfDead() {
-        guard live != nil, let at = lastLiveAt, Date().timeIntervalSince(at) > Self.deadAfter else { return }
-        live = nil
+        guard let live, let at = lastLiveAt,
+              Date().timeIntervalSince(at) > (live.isPaused ? Self.parkedDeadAfter : Self.deadAfter) else { return }
+        self.live = nil
     }
 
     /// Ask the phone to start a scheduled drive by its id.
-    func startDrive(id: String) { send(["action": "start", "id": id], queueIfNeeded: true) }
+    /// Both queued actions carry when they were tapped (and "End" which drive was on screen), so one
+    /// delivered hours later can't start or end the wrong drive.
+    func startDrive(id: String) {
+        send(["action": "start", "id": id, "sentAt": Date().timeIntervalSince1970], queueIfNeeded: true)
+    }
     /// Live-drive controls. "End" is the one whose loss is costly (the drive keeps recording), so it
     /// is queued too when the phone can't be reached right now.
-    func endDrive()     { send(["action": "end"], queueIfNeeded: true) }
+    func endDrive() {
+        var message: [String: Any] = ["action": "end", "sentAt": Date().timeIntervalSince1970]
+        if let start = live?.startDate { message["driveStart"] = start.timeIntervalSince1970 }
+        send(message, queueIfNeeded: true)
+    }
     func arriveAtStop() { send(["action": "arrive"]) }
     /// Ask the phone for the latest drives/stats/live frame right now (on launch, on foreground and
     /// whenever the phone becomes reachable) instead of waiting for its next scheduled push.

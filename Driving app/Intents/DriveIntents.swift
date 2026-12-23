@@ -22,19 +22,10 @@ struct PlaceEntity: AppEntity {
 }
 
 struct PlaceEntityQuery: EntityQuery, EntityStringQuery {
-    /// One container for every Siri/Shortcuts lookup — opening a fresh one per parameter screen
-    /// (three query methods, each called repeatedly while Shortcuts disambiguates) was slow and put
-    /// a second container on the same store in the app process.
-    @MainActor
-    private static let container: ModelContainer? = try? ModelContainer(
-        for: DriveTrip.self, TrackPoint.self, ScheduledDrive.self, GasEntry.self, Vehicle.self,
-        UserSettings.self, SavedPlace.self, PayerGroup.self)
-
     /// Reads the same on-disk store the app uses (a read-only fetch; the app owns all writes).
     @MainActor
     private func allPlaces() -> [PlaceEntity] {
-        guard let container = Self.container,
-              let places = try? container.mainContext.fetch(
+        guard let places = try? AppStore.container.mainContext.fetch(
                 FetchDescriptor<SavedPlace>(sortBy: [SortDescriptor(\.sortOrder)]))
         else { return [] }
         return places.map { PlaceEntity(id: $0.id, label: $0.label, address: $0.address) }

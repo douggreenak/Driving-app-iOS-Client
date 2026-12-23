@@ -215,7 +215,13 @@ struct LocationSearchSheet: View {
                                                      set: { if !$0 { pendingDelete = nil } }),
                                 titleVisibility: .visible) {
                 Button("Remove", role: .destructive) {
-                    if let p = pendingDelete { Haptics.warning(); context.delete(p); try? context.save() }
+                    if let p = pendingDelete {
+                        Haptics.warning()
+                        CloudSync.placeDeleted(p.label)
+                        context.delete(p)
+                        try? context.save()
+                        CloudSync.pushCarsAndPlaces(context)
+                    }
                     pendingDelete = nil
                 }
             }

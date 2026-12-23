@@ -56,7 +56,9 @@ struct LiveTrackingView: View {
     /// Measured height of `bottomControls`, so `recenterButton` can sit just above it regardless of
     /// which of its several states (pre-start / paused / mid-route-with-fuel-chip / …) is showing.
     @State private var bottomControlsHeight: CGFloat = 160
-    @State private var didAutoStart = false
+    /// This drive's ending has been dealt with (summary shown, or saved straight away), so the
+    /// tracker's stop being observed as well can't do it twice.
+    @State private var finishHandled = false
     /// Bottom edge (screen coordinates) of the stats/turn cards stacked at the top. The map keeps that
     /// much of its top covered so the car's marker sits in the VISIBLE middle, not under the cards.
     @State private var topCoverHeight: CGFloat = 0
@@ -160,6 +162,11 @@ struct LiveTrackingView: View {
             // while this view doesn't exist (minimized), so they can't live on a view's own
             // `.onReceive`. `setup()` picks up the result (e.g. a watch-triggered end while minimized)
             // when this view reappears.
+            .onChange(of: tracker.isTracking) { _, tracking in
+                // Ended from the Watch or Siri while this screen was already up: nothing re-appears, so
+                // `setup()` never runs, and the drive used to sit here stopped and unsaved.
+                if tracking { finishHandled = false } else if tracker.startTime != nil { presentSummaryOrAutoSave() }
+            }
             .sheet(isPresented: $showingSummary) {
                 TripSummaryView(tracker: tracker, vehicle: selectedVehicle,
                                 initialPaidBy: tracker.plannedPaidBy,
@@ -229,13 +236,10 @@ struct LiveTrackingView: View {
             }
         }
         // Everything below (recovery check, default-payer seed, auto-start) is once-only setup for a
-        // BRAND NEW drive. `tracker.startTime` — set only once `startTracking()`/`resume(from:)`
-        // actually runs — is the reliable signal for that, unlike this view's own `@State` (including
-        // `didAutoStart`): minimizing dismisses this view's full-screen cover, which tears down all of
-        // its `@State`, so restoring (or a watch-triggered end bringing the full view back to show its
-        // summary) reconstructs a fresh view whose `didAutoStart` would incorrectly read `false` again
-        // even though the drive has been running (or just finished) the whole time. `tracker` itself,
-        // by contrast, survives minimize/restore (see the `tracker` property's doc comment).
+        // BRAND NEW ad-hoc drive. `tracker.startTime` — set only once `startTracking()`/`resume(from:)`
+        // actually runs — is the reliable signal for that, unlike this view's own `@State`, which is
+        // torn down when minimizing dismisses the cover. Scheduled and "Go to" drives are always
+        // already recording by now (`ActiveDriveController.start` begins them).
         guard tracker.startTime == nil else {
             if tracker.isTracking {
                 // Already under way — resync what a freshly (re)constructed view needs instead of
@@ -243,117 +247,24 @@ struct LiveTrackingView: View {
                 guide.invalidate()
                 guide.refresh(tracker: tracker)
                 activeDrive.pushLiveUpdate()
-            } else if !tracker.points.isEmpty, !showingSummary {
+            } else {
                 // Stopped but never shown its summary — e.g. a watch-triggered "End Drive" that fired
                 // while this view was minimized (see `ActiveDriveController.handleEndFromWatch`).
                 presentSummaryOrAutoSave()
             }
             return
         }
-        // A scheduled or "Go to" drive starts a fresh auto-started session; only an ad-hoc drive
-        // (Track / Start a Drive) offers to recover an interrupted session first.
-        if scheduled == nil, goTo == nil {
-            recovered = LocationTracker.recoverableSession()
-            // Seed the payer from the user's default for non-scheduled drives (a recovered session
-            // overrides this with its own saved payer when resumed).
-            tracker.plannedPaidBy = settingsList.first?.defaultPaidByRaw ?? PayerGroup.selfKey
-        }
-        // Auto-start a "Go to" drive once, pre-loaded with its destination & computed ETA so it
-        // grades on-time exactly like a scheduled drive — but without touching the schedule.
-        if let goTo, !didAutoStart {
-            didAutoStart = true
-            tracker.setRoute(stops: [], finalDestination: goTo.coordinate, finalName: goTo.name)
-            tracker.tripName = "To \(goTo.name)"
-            // Anchor departure/arrival at the actual start instant so the ETA-fetch latency doesn't
-            // skew the recorded delay; arrival = start + predicted travel (nil ETA → ungraded).
-            let start = Date()
-            tracker.scheduledDeparture = start
-            tracker.scheduledArrival = goTo.travelSeconds.map { start.addingTimeInterval(TimeInterval($0)) }
-            tracker.plannedCategory = goTo.category
-            tracker.plannedPaidBy = goTo.paidBy
-            tracker.plannedVehicleName = goTo.vehicleName
-            startTracking()
-        }
-        // Auto-start a scheduled drive once, pre-loaded with its destination & schedule timing.
-        if let scheduled, !didAutoStart {
-            didAutoStart = true
-            // Build the leg targets (stops → destination) so a multi-stop schedule advances leg by leg.
-            tracker.setRoute(stops: scheduled.stops,
-                             finalDestination: scheduled.endCoordinate,
-                             finalName: scheduled.endAddress)
-            tracker.tripName = scheduled.title
-            // The occurrence happening today: the schedule's departure & arrival times-of-day on
-            // today's date. (Computing these directly avoids the delay being read as the full
-            // travel time.)
-            let cal = Calendar.current
-            let today = Date()
-            let depT = cal.dateComponents([.hour, .minute], from: scheduled.departure)
-            let arrT = cal.dateComponents([.hour, .minute], from: scheduled.scheduledArrival)
-            let schedDep = cal.date(bySettingHour: depT.hour ?? 0, minute: depT.minute ?? 0, second: 0, of: today) ?? today
-            var schedArr = cal.date(bySettingHour: arrT.hour ?? 0, minute: arrT.minute ?? 0, second: 0, of: today) ?? today
-            if schedArr < schedDep { schedArr = cal.date(byAdding: .day, value: 1, to: schedArr) ?? schedArr }  // overnight
-            tracker.scheduledDeparture = schedDep
-            tracker.scheduledArrival = schedArr
-            tracker.plannedCategory = scheduled.category
-            tracker.plannedPaidBy = scheduled.paidByRaw
-            tracker.plannedVehicleName = scheduled.vehicleName
-            // Mark this occurrence as departed for the departures board.
-            scheduled.lastStartedAt = .now
-            try? context.save()
-            startTracking()
-        }
+        // An ad-hoc drive (Track / Start a Drive) offers to recover an interrupted session first.
+        recovered = LocationTracker.recoverableSession()
+        // Seed the payer from the user's default (a recovered session overrides this with its own
+        // saved payer when resumed).
+        tracker.plannedPaidBy = settingsList.first?.defaultPaidByRaw ?? PayerGroup.selfKey
     }
 
     // MARK: - Map
 
     private var mapLayer: some View {
-        Map(position: $cameraPosition) {
-            UserAnnotation()
-
-            // Guide route ahead — the focal "where to drive" element while a drive is under way: a
-            // vivid sky-cyan (deliberately a different hue from the traveled track's plain blue, not
-            // just a faint dotted variant of it) with bold, legible dashes rather than a near-invisible
-            // dotted trace. Drawn first so the traveled track sits on top of it; the two rarely overlap
-            // in practice since one trails behind the current position and the other leads ahead of it.
-            // Also drawn BEFORE the drive starts once a destination is set, as a route preview.
-            if guide.coordinates.count >= 2 {
-                MapPolyline(coordinates: guide.coordinates)
-                    .stroke(Color.driveGuideRoute,
-                            style: StrokeStyle(lineWidth: 6, lineCap: .round, lineJoin: .round, dash: [3, 11]))
-            }
-
-            // Traveled track — the actual recorded drive, this app's core record. Slightly receded
-            // (vs. full-opacity blue) so the guide route ahead reads as the primary "what to do next"
-            // element while actively driving, without losing visibility of where you've been.
-            let traveled = trail.coordinates(for: tracker.points)
-            if traveled.count >= 2 {
-                MapPolyline(coordinates: traveled)
-                    .stroke(.blue.opacity(0.85), style: StrokeStyle(lineWidth: 5, lineCap: .round, lineJoin: .round))
-            }
-            if let start = tracker.startCoordinate, tracker.isTracking {
-                Annotation("Start", coordinate: start) {
-                    Circle().fill(.green).frame(width: 14, height: 14)
-                        .overlay(Circle().stroke(.white, lineWidth: 2))
-                }
-            }
-            // Multi-leg: draw every intermediate stop — reached ones checked green, upcoming ones
-            // dimmed & numbered — plus the final destination pin.
-            ForEach(Array(tracker.legTargets.enumerated()), id: \.element.id) { i, target in
-                if i < tracker.legTargets.count - 1 || !tracker.hasActiveTarget {
-                    Annotation(target.address.isEmpty ? "Stop \(i + 1)" : target.address,
-                               coordinate: target.coordinate) {
-                        legStopPin(index: i)
-                    }
-                }
-            }
-            if tracker.hasActiveTarget, let dest = tracker.legTargets.last?.coordinate ?? tracker.destination {
-                Annotation(tracker.finalDestinationName ?? tracker.destinationName ?? "Destination", coordinate: dest) {
-                    Image(systemName: "mappin.circle.fill")
-                        .font(.title)
-                        .foregroundStyle(.red)
-                }
-            }
-        }
+        LiveRouteMap(tracker: tracker, guide: guide, trail: trail, cameraPosition: $cameraPosition)
         .mapStyle(.standard(elevation: .flat))
         // The system compass/user-location controls anchor to the top safe area — directly underneath
         // the leg strip and stats HUD this screen stacks there, so they were drawn behind (or poking
@@ -418,31 +329,9 @@ struct LiveTrackingView: View {
         .onChange(of: tracker.currentLegIndex) { _, _ in
             guide.invalidate()
             guide.clear()
-            tracker.appleMapsExpectedTravelTime = nil
-            tracker.appleMapsTravelTimeFetchDate = nil
             guide.refresh(tracker: tracker)
         }
         .ignoresSafeArea(edges: .top)
-    }
-
-    /// A numbered pin for an intermediate stop: green + checkmark once reached, dimmed & numbered
-    /// while still upcoming, highlighted when it's the current leg's target.
-    private func legStopPin(index: Int) -> some View {
-        let reached = index < tracker.currentLegIndex
-        let isCurrent = index == tracker.currentLegIndex
-        return ZStack {
-            Circle()
-                .fill(reached ? Color.green : (isCurrent ? Color.red : Color.gray))
-                .frame(width: 22, height: 22)
-                .overlay(Circle().stroke(.white, lineWidth: 2))
-                .shadow(radius: 2)
-            if reached {
-                Image(systemName: "checkmark").font(.caption2.weight(.bold)).foregroundStyle(.white)
-            } else {
-                Text("\(index + 1)").font(.caption2.weight(.bold)).foregroundStyle(.white)
-            }
-        }
-        .opacity(reached ? 0.85 : (isCurrent ? 1 : 0.7))
     }
 
     // MARK: - Leg progress strip
@@ -543,7 +432,7 @@ struct LiveTrackingView: View {
     /// Zoom out so the whole drive fits: where you've been, the guide line ahead, every stop and the
     /// destination. Releases the follow lock (tap the location button to go back to following).
     private func fitWholeRoute() {
-        var pts = trail.coordinates(for: tracker.points)
+        var pts = tracker.points.map(\.coordinate)
         pts.append(contentsOf: guide.coordinates)
         pts.append(contentsOf: tracker.legTargets.map(\.coordinate))
         if let loc = tracker.currentLocation { pts.append(loc) }
@@ -753,7 +642,7 @@ struct LiveTrackingView: View {
                             titleVisibility: .visible) {
             Button("Discard \(rec.points.count) Points", role: .destructive) {
                 LocationTracker.discardRecoverableSession()
-                recovered = nil
+                recovered = LocationTracker.recoverableSession()  // another one may be waiting
                 // This recovered session belongs to a previous process that force-quit before
                 // calling `end()` — nothing in THIS process's `LiveActivityController` knows about
                 // it, so the normal `activeDrive.endLiveActivity()` path (which only acts on an
@@ -934,6 +823,12 @@ struct LiveTrackingView: View {
     /// Show the "Trip Complete" sheet — unless the user turned it off in Settings ("Don't show
     /// again"), in which case save straight away with the drive's planned category and payer.
     private func presentSummaryOrAutoSave() {
+        guard !finishHandled else { return }
+        finishHandled = true
+        // Only one sheet can be up: an open picker would swallow the summary.
+        showingVehiclePicker = false
+        showingAddStop = false
+        showingDivertSearch = false
         if settingsList.first?.skipTripSummary == true {
             saveTrip(category: tracker.plannedCategory, paidBy: tracker.plannedPaidBy, notes: nil)
         } else {
@@ -1090,11 +985,7 @@ struct LiveTrackingView: View {
         tracker.startTracking()
         followUser = true
         cameraPosition = followCameraPosition()
-        guide.clear()
-        guide.invalidate()
-        guide.refresh(tracker: tracker)
-        activeDrive.startLiveActivity()
-        activeDrive.broadcastLive()
+        activeDrive.recordingBegan(tracker)
     }
 
     /// Continue an interrupted drive: rebuild the tracker from the crash log and pick up recording
@@ -1106,11 +997,7 @@ struct LiveTrackingView: View {
         recovered = nil
         followUser = true
         cameraPosition = followCameraPosition()
-        guide.clear()
-        guide.invalidate()
-        guide.refresh(tracker: tracker)
-        activeDrive.startLiveActivity()
-        activeDrive.broadcastLive()
+        activeDrive.recordingBegan(tracker)
     }
 
     // Live Activity start/update/end + Watch live-broadcast all live on `ActiveDriveController` now
@@ -1121,7 +1008,9 @@ struct LiveTrackingView: View {
         let scheduledDeparture = tracker.scheduledDeparture
         let scheduledArrival = tracker.scheduledArrival
         let tripName = tracker.tripName
-        let schedStart = scheduled?.startAddress
+        let schedule = activeDrive.liveSchedule
+        let schedStart = schedule?.startAddress
+        let resumedID = tracker.resumedTripID
         let vehName = selectedVehicle?.name
         let vehMpg = selectedVehicle?.avgMpg
         let legTargets = tracker.legTargets
@@ -1140,17 +1029,20 @@ struct LiveTrackingView: View {
             reachedFinal = tracker.hasActiveTarget
         }
         let finalName = tracker.finalDestinationName ?? tracker.destinationName
-        // Dismiss + clear the crash log *synchronously* so the trip can't be saved twice (a second
-        // Save tap during the async save, or a stale crash-recovery) creating a duplicate.
-        tracker.clearCrashLog()
+        // Dismiss + set the crash log aside *synchronously* so the trip can't be saved twice (a second
+        // Save tap during the async save, or a stale crash-recovery). It is deleted only once the trip
+        // is in the database.
+        let log = tracker.stashCrashLog(category: category, paidBy: paidBy, vehicleName: vehName, notes: notes)
         showingSummary = false
         // The scheduled occurrence is done — drop it off the departures board.
-        scheduled?.lastCompletedAt = .now
+        schedule?.lastCompletedAt = .now
         try? context.save()
-        guard pts.first?.coordinate != nil, pts.last?.coordinate != nil else {
+        guard pts.count >= 2 else {
+            DriveLogger.finishPending(log, saved: true)  // no track to keep
             finishAndExit()
             return
         }
+        let work = BackgroundWork("Save drive")
         // Split the recording into legs at the stop boundaries. A multi-stop drive becomes several
         // separate, linked trips (one per leg); a single-leg drive stays one standalone trip.
         Task { @MainActor in
@@ -1161,29 +1053,29 @@ struct LiveTrackingView: View {
                 vehName: vehName, vehMpg: vehMpg,
                 scheduledDeparture: scheduledDeparture, scheduledArrival: scheduledArrival,
                 divertedFrom: divertedFrom, divertLegIndex: divertLeg)
-            await saveInputs(inputs)
+            DriveLogger.finishPending(log, saved: await saveInputs(inputs, replacing: resumedID))
+            work.end()
         }
         finishAndExit()
     }
 
     /// Persist the split result: >1 leg → a linked journey; exactly 1 → a standalone trip; 0 → the
     /// drive had no leg with ≥2 points (not a recordable trip), so nothing is saved.
+    ///
+    /// `replacing` is the saved trip this drive continued: the new recording contains its whole track
+    /// plus everything since, so it is removed — but only after the new one is safely stored.
+    /// Returns false if anything failed to save.
     @MainActor
-    private func saveInputs(_ inputs: [TripStore.Input]) async {
+    private func saveInputs(_ inputs: [TripStore.Input], replacing resumedID: UUID?) async -> Bool {
+        guard !inputs.isEmpty else { return true }
         var inputs = inputs
-        // A drive resumed from a saved trip replaces that trip: the new recording contains the whole
-        // old track plus everything since. Carry the original's notes/favorite over, and remove the
-        // original (cloud row too — retried by sync if the delete can't reach the server right now).
-        var keepFavorite = false
-        if let original = activeDrive.context.resumedTrip {
-            if !inputs.isEmpty, inputs[0].notes == nil { inputs[0].notes = original.notes }
-            keepFavorite = original.isFavorite
-            let jid = original.journeyID
-            if let rid = original.remoteID { await CloudSync.deleteRemoteTrip(rid) }
-            context.delete(original)
-            try? context.save()
-            TripStore.renumberJourney(jid, context: context)
+        func original() -> DriveTrip? {
+            guard let resumedID else { return nil }
+            var d = FetchDescriptor<DriveTrip>(predicate: #Predicate { $0.id == resumedID })
+            d.fetchLimit = 1
+            return try? context.fetch(d).first
         }
+        if inputs[0].notes == nil { inputs[0].notes = original()?.notes }
         // A stop shorter than `Connection.maxLayover` is a *connection* inside one journey; a longer
         // one ends the trip, so the legs on either side are saved as separate groups.
         var groups: [[TripStore.Input]] = []
@@ -1196,18 +1088,22 @@ struct LiveTrackingView: View {
                 groups.append([first])
             }
         }
-        for group in groups {
-            if group.count == 1 {
-                await TripStore.save(group[0], context: context)
-            } else {
-                await TripStore.saveJourney(group, context: context)
-            }
+        var saved: [DriveTrip] = []
+        for group in groups { saved += await TripStore.saveJourney(group, context: context) }
+        guard saved.count == inputs.count else { return false }
+
+        // Nothing recorded since resuming gives back the original itself — keep it.
+        if let old = original(), !saved.contains(where: { $0.id == old.id }) {
+            if old.isFavorite { saved.last?.isFavorite = true }
+            let jid = old.journeyID
+            let remoteID = old.remoteID
+            context.delete(old)
+            try? context.save()
+            TripStore.renumberJourney(jid, context: context)
+            // The cloud row too — retried by sync if the server can't be reached right now.
+            if let remoteID { await CloudSync.deleteRemoteTrip(remoteID) }
         }
-        if keepFavorite {
-            var d = FetchDescriptor<DriveTrip>(sortBy: [SortDescriptor(\.date, order: .reverse)])
-            d.fetchLimit = 1
-            if let newest = try? context.fetch(d).first { newest.isFavorite = true; try? context.save() }
-        }
+        return true
     }
 
     /// Segment a finished recording into one `TripStore.Input` per leg. Endpoint names are resolved
@@ -1327,7 +1223,7 @@ struct LiveTrackingView: View {
         // A discarded scheduled drive is still *over* — record completion so its occurrence drops
         // off the departures board, exactly like Save does. Without this the drive stays stuck
         // showing DEPARTED (lastStartedAt was set at launch, but nothing recorded the finish).
-        scheduled?.lastCompletedAt = .now
+        activeDrive.liveSchedule?.lastCompletedAt = .now
         try? context.save()
         finishAndExit()
     }
@@ -1348,25 +1244,31 @@ struct LiveTrackingView: View {
         }
     }
 
-    /// Synchronous entry point for the recovery banner's Save button: hide the banner and clear the
-    /// on-disk log *before* any await so a double-tap can't save (and sync) the drive twice. The
-    /// recovered points/meta live in `rec` (memory), so saving still works after the log is cleared.
+    /// Synchronous entry point for the recovery banner's Save button: hide the banner and set the
+    /// on-disk log aside *before* any await so a double-tap can't save (and sync) the drive twice. The
+    /// log is deleted once the trip is stored.
     private func startSaveRecovered(_ rec: DriveLogger.Recovered) {
         guard recovered != nil else { return }
         recovered = nil
-        LocationTracker.discardRecoverableSession()
+        let log = DriveLogger().stash()
         // Same as the trash button: this session's Live Activity (if any) belongs to a previous,
         // now-dead process — this one never called `start()` for it, so nothing else will end it.
         #if canImport(ActivityKit) && !os(macOS)
         Task { await LiveActivityController.endOrphaned() }
         #endif
-        Task { await saveRecovered(rec) }
+        let work = BackgroundWork("Save recovered drive")
+        Task {
+            DriveLogger.finishPending(log, saved: await saveRecovered(rec))
+            // Another unsaved drive may have been waiting behind this one.
+            if !tracker.isTracking { recovered = LocationTracker.recoverableSession() }
+            work.end()
+        }
     }
 
-    private func saveRecovered(_ rec: DriveLogger.Recovered) async {
+    private func saveRecovered(_ rec: DriveLogger.Recovered) async -> Bool {
         let veh = vehicles.first(where: { $0.name == rec.meta.vehicleName })
         let pts = rec.points
-        guard pts.count >= 2 else { return }
+        guard pts.count >= 2 else { return true }
         let meta = rec.meta
         let category = TripCategory(rawValue: meta.category) ?? .other
         let paidBy = meta.paidBy
@@ -1375,11 +1277,11 @@ struct LiveTrackingView: View {
         let inputs = await buildLegInputs(
             pts: pts, legTargets: meta.legTargets, boundaries: meta.legPointBoundaries,
             firstLegStart: nil, reachedFinal: false, finalName: nil,
-            category: category, paidBy: paidBy, notes: "Recovered drive", tripName: meta.tripName,
+            category: category, paidBy: paidBy, notes: meta.notes ?? "Recovered drive", tripName: meta.tripName,
             vehName: meta.vehicleName, vehMpg: veh?.avgMpg,
             scheduledDeparture: meta.scheduledDeparture, scheduledArrival: meta.scheduledArrival,
             divertedFrom: meta.divertedFromName, divertLegIndex: meta.divertLegIndex)
-        await saveInputs(inputs)
+        return await saveInputs(inputs, replacing: meta.resumedTripID)
     }
 
     private func stopIfNeededAndDismiss() {
@@ -1402,28 +1304,123 @@ struct LiveTrackingView: View {
     }
 }
 
-/// Grows a thinned copy of the recorded track as fixes arrive. Rebuilding `points.map(\.coordinate)` for
-/// thousands of fixes on every redraw (about once a second) made the live map heavier the longer a
-/// drive ran; this only touches the new points. Reference type on purpose: mutating it during `body`
-/// must not invalidate the view.
-final class TrailCache {
-    private var coords: [CLLocationCoordinate2D] = []
-    private var consumed = 0
+/// The live map's contents, in a view of its own. Inside `LiveTrackingView.body`, which reads the elapsed
+/// time, the map and the whole trail were rebuilt every second even with the car standing still.
+private struct LiveRouteMap: View {
+    let tracker: LocationTracker
+    let guide: GuideRoute
+    let trail: TrailCache
+    @Binding var cameraPosition: MapCameraPosition
 
-    func coordinates(for points: [RecordedPoint]) -> [CLLocationCoordinate2D] {
-        if points.count < consumed { coords = []; consumed = 0 }   // a new drive
-        guard points.count > consumed else { return coords }
-        for p in points[consumed...] {
-            if let last = coords.last, p.coordinate.distanceMeters(to: last) < 4 { continue }
-            coords.append(p.coordinate)
+    var body: some View {
+        Map(position: $cameraPosition) {
+            UserAnnotation()
+
+            // Guide route ahead — the focal "where to drive" element while a drive is under way: a
+            // vivid sky-cyan (deliberately a different hue from the traveled track's plain blue, not
+            // just a faint dotted variant of it) with bold, legible dashes rather than a near-invisible
+            // dotted trace. Drawn first so the traveled track sits on top of it; the two rarely overlap
+            // in practice since one trails behind the current position and the other leads ahead of it.
+            // Also drawn BEFORE the drive starts once a destination is set, as a route preview.
+            if guide.coordinates.count >= 2 {
+                MapPolyline(coordinates: guide.coordinates)
+                    .stroke(Color.driveGuideRoute,
+                            style: StrokeStyle(lineWidth: 6, lineCap: .round, lineJoin: .round, dash: [3, 11]))
+            }
+
+            // Traveled track — the actual recorded drive, this app's core record. Slightly receded
+            // (vs. full-opacity blue) so the guide route ahead reads as the primary "what to do next"
+            // element while actively driving, without losing visibility of where you've been.
+            ForEach(trail.update(with: tracker.points)) { chunk in
+                MapPolyline(chunk.line)
+                    .stroke(.blue.opacity(0.85), style: StrokeStyle(lineWidth: 5, lineCap: .round, lineJoin: .round))
+            }
+            if let start = tracker.startCoordinate, tracker.isTracking {
+                Annotation("Start", coordinate: start) {
+                    Circle().fill(.green).frame(width: 14, height: 14)
+                        .overlay(Circle().stroke(.white, lineWidth: 2))
+                }
+            }
+            // Multi-leg: draw every intermediate stop — reached ones checked green, upcoming ones
+            // dimmed & numbered — plus the final destination pin.
+            ForEach(Array(tracker.legTargets.enumerated()), id: \.element.id) { i, target in
+                if i < tracker.legTargets.count - 1 || !tracker.hasActiveTarget {
+                    Annotation(target.address.isEmpty ? "Stop \(i + 1)" : target.address,
+                               coordinate: target.coordinate) {
+                        legStopPin(index: i)
+                    }
+                }
+            }
+            if tracker.hasActiveTarget, let dest = tracker.legTargets.last?.coordinate ?? tracker.destination {
+                Annotation(tracker.finalDestinationName ?? tracker.destinationName ?? "Destination", coordinate: dest) {
+                    Image(systemName: "mappin.circle.fill")
+                        .font(.title)
+                        .foregroundStyle(.red)
+                }
+            }
         }
-        // Always end exactly on the newest fix so the line reaches the car.
-        if let newest = points.last?.coordinate, let last = coords.last,
-           last.latitude != newest.latitude || last.longitude != newest.longitude {
-            coords.append(newest)
+    }
+
+    /// A numbered pin for an intermediate stop: green + checkmark once reached, dimmed & numbered
+    /// while still upcoming, highlighted when it's the current leg's target.
+    private func legStopPin(index: Int) -> some View {
+        let reached = index < tracker.currentLegIndex
+        let isCurrent = index == tracker.currentLegIndex
+        return ZStack {
+            Circle()
+                .fill(reached ? Color.green : (isCurrent ? Color.red : Color.gray))
+                .frame(width: 22, height: 22)
+                .overlay(Circle().stroke(.white, lineWidth: 2))
+                .shadow(radius: 2)
+            if reached {
+                Image(systemName: "checkmark").font(.caption2.weight(.bold)).foregroundStyle(.white)
+            } else {
+                Text("\(index + 1)").font(.caption2.weight(.bold)).foregroundStyle(.white)
+            }
+        }
+        .opacity(reached ? 0.85 : (isCurrent ? 1 : 0.7))
+    }
+}
+
+/// Grows a thinned copy of the recorded track as fixes arrive, split into fixed pieces. A finished piece
+/// keeps the same `MKPolyline`, which MapKit leaves alone, so each fix only redraws the last short piece
+/// however long the drive gets. Reference type on purpose: mutating it during `body` must not invalidate
+/// the view.
+final class TrailCache {
+    struct Chunk: Identifiable { let id: Int; let line: MKPolyline }
+    private static let chunkSize = 150
+    private static let minMeters = 6.0
+
+    private var finished: [Chunk] = []
+    private var open: [CLLocationCoordinate2D] = []
+    private var consumed = 0
+    private var firstFix: Date?
+    private var current: [Chunk] = []
+
+    func update(with points: [RecordedPoint]) -> [Chunk] {
+        if points.count < consumed || points.first?.t != firstFix {   // a new drive
+            finished = []; open = []; consumed = 0; current = []
+            firstFix = points.first?.t
+        }
+        guard points.count > consumed else { return current }
+        for p in points[consumed...] {
+            if let last = open.last, p.coordinate.distanceMeters(to: last) < Self.minMeters { continue }
+            open.append(p.coordinate)
+            if open.count >= Self.chunkSize {
+                finished.append(Chunk(id: finished.count, line: MKPolyline(coordinates: open, count: open.count)))
+                open = [p.coordinate]   // the next piece starts where this one ended
+            }
         }
         consumed = points.count
-        return coords
+        // Always end exactly on the newest fix so the line reaches the car. Not kept in `open`: measuring
+        // the next fix against it is what let nearly every point through the thinning.
+        var tail = open
+        if let newest = points.last?.coordinate { tail.append(newest) }
+        current = finished
+        if tail.count >= 2 {
+            current.append(Chunk(id: finished.count, line: MKPolyline(coordinates: tail, count: tail.count)))
+        }
+        return current
     }
 }
 

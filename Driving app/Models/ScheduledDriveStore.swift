@@ -120,16 +120,41 @@ enum ScheduledDriveStore {
         var changed = false
         var missing: [ScheduledDrive] = []   // unchanged here, gone from the server
         var cleanLinked = 0
+        var linked = Set(drives.compactMap(\.remoteID))
 
         // Failures are tracked PER DRIVE: one row the server keeps rejecting must not stop the rest.
         for drive in drives {
+            guard !drive.isDeleted, drive.modelContext != nil else { continue }   // deleted during an await
             let p = payload(for: drive)
             let sig = signature(p)
             guard let rid = drive.remoteID else {
-                if let created = try? await APIClient.createScheduledDrive(p) {
-                    drive.remoteID = created.id
-                    drive.synced = true
-                    sigs[created.id] = sig
+                // Without the server's list there is no telling whether this drive is already on it.
+                guard let remote else { continue }
+                // An earlier upload may have worked without its reply ever arriving. Link to that row
+                // instead of creating a second one.
+                let twin = remote.first { !linked.contains($0.id) && tombstones()[$0.id] == nil && isTwin($0, of: p) }
+                var id = twin?.id
+                if id == nil {
+                    guard let created = try? await APIClient.createScheduledDrive(p) else { continue }
+                    id = created.id
+                }
+                guard let id else { continue }
+                linked.insert(id)
+                guard !drive.isDeleted, drive.modelContext != nil else {
+                    recordLocalDeletion(remoteID: id)   // deleted while it was uploading
+                    try? await APIClient.deleteScheduledDrive(id: id)
+                    continue
+                }
+                drive.remoteID = id
+                drive.synced = true
+                // What was sent, under its new id. A linked row may differ in the details, so it is left
+                // unrecorded and the phone's copy goes up on the next pass.
+                if twin == nil {
+                    var sent = p
+                    sent.id = id
+                    sigs[id] = signature(sent)
+                } else {
+                    rerunRequested = true
                 }
                 continue
             }
@@ -179,7 +204,7 @@ enum ScheduledDriveStore {
         // or another device — UNLESS this device deleted it itself and is just waiting to confirm
         // that with the server (below); pulling it back in would silently undo the user's delete.
         let current = (try? context.fetch(FetchDescriptor<ScheduledDrive>())) ?? []
-        let localRemoteIDs = Set(current.compactMap { $0.remoteID })
+        let localRemoteIDs = Set(current.compactMap { $0.remoteID }).union(linked)
         let tombstoned = tombstones()
         for r in remote where !localRemoteIDs.contains(r.id) && tombstoned[r.id] == nil {
             insertLocal(from: r, context: context)
@@ -192,6 +217,14 @@ enum ScheduledDriveStore {
             if (try? await APIClient.deleteScheduledDrive(id: r.id)) != nil { clearTombstone(r.id) }
         }
         return changed
+    }
+
+    /// The same drive, by everything that identifies one: title, first departure, repeat and both ends.
+    private static func isTwin(_ r: APIScheduledDrive, of p: APIScheduledDrivePayload) -> Bool {
+        r.title == p.title && r.repeatRule == p.repeatRule
+            && parseDate(r.departure).map { iso.string(from: $0) } == p.departure
+            && abs(r.startLat - p.startLat) < 1e-4 && abs(r.startLng - p.startLng) < 1e-4
+            && abs(r.endLat - p.endLat) < 1e-4 && abs(r.endLng - p.endLng) < 1e-4
     }
 
     /// Copies a server row onto a local drive if they differ. Returns true if it changed anything.

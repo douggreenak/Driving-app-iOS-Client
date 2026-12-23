@@ -14,6 +14,7 @@ struct ScreenshotHarness: View {
                              PayerGroup.self])
         let config = ModelConfiguration(isStoredInMemoryOnly: true)
         let c = try! ModelContainer(for: schema, configurations: config)
+        UserDefaults.standard.removeObject(forKey: "didSeedPayerGroups.v1")  // this database is new on every launch
         PayerGroupStore.seedIfNeeded(context: c.mainContext)
         return c
     }()
@@ -91,10 +92,14 @@ struct ScreenshotHarness: View {
             case "track":
                 LiveTrackingView(previewTracker: SampleData.inProgressTracker())
             case "gototrack":
-                LiveTrackingView(goTo: QuickTrip(
-                    name: "Home",
-                    coordinate: CLLocationCoordinate2D(latitude: 61.2181, longitude: -149.9003),
-                    travelSeconds: 15 * 60))
+                if let tracker = activeDrive.tracker { LiveTrackingView(tracker: tracker) } else {
+                    Color.clear.onAppear {
+                        activeDrive.start(goTo: QuickTrip(
+                            name: "Home",
+                            coordinate: CLLocationCoordinate2D(latitude: 61.2181, longitude: -149.9003),
+                            travelSeconds: 15 * 60))
+                    }
+                }
             case "trackleg":
                 LiveTrackingView(previewTracker: SampleData.multiLegTracker(paused: false))
             case "trackpaused":
@@ -123,6 +128,8 @@ struct ScreenshotHarness: View {
                 TripSummaryView(tracker: SampleData.inProgressTracker(),
                                 vehicle: seededVehicle,
                                 onSave: { _, _, _ in }, onDiscard: {})
+            case "selftest":
+                SelfTestView(container: container)
             default:
                 Text("Unknown screen: \(screen)")
             }
